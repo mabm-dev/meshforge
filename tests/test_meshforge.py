@@ -24,7 +24,7 @@ def test_cli_defaults_to_ssh_tower_runner():
     parser = build_parser()
     args = parser.parse_args(["refine", "dummy.glb"])
     assert args.runner == "ssh"
-    assert args.ssh_host == "bigpc-torre"
+    assert args.ssh_host == "100.83.223.92"
     assert args.preset == "unity_architecture"
 
 

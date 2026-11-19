@@ -68,28 +68,42 @@ meshforge/
 ├── src/
 │   └── meshforge/
 │       ├── __init__.py
-│       ├── cli.py                        # Interfaz CLI (refine / generate / inspect)
-│       ├── presets.py                    # Presets: mobile, unity_prop, hero, architecture
+│       ├── blender_worker.py             # Worker Blender headless (QEM multi-etapa + Planar + Cycles GPU PBR bake)
+│       ├── cli.py                        # Interfaz CLI (refine / generate / inspect / presets)
 │       ├── comfy_launcher.py             # Cliente ComfyUI para lanzar TRELLIS.2 (Receta F2)
-│       └── pipeline.py                   # Orquestador de limpieza, retopo, UV y baking
+│       ├── pipeline.py                   # Orquestador High-Poly -> Game-Ready
+│       ├── presets.py                    # Presets: unity_architecture, unity_prop, unity_hero, mobile_vr, unreal_prop
+│       ├── remote_runner.py              # Ejecucion remota en la torre por SSH/SCP (runner por defecto)
+│       └── textures.py                   # Empaquetado Unity URP/HDRP Mask Map (R=Met, G=AO, A=Smoothness)
+├── tests/
+│   └── test_meshforge.py                 # Tests unitarios rapidos (sin GPU ni Blender)
 ├── viewer/
 │   └── index.html                        # Visor comparativo High-Poly vs Low-Poly (Three.js)
+├── workflows/
+│   └── trellis2_una_imagen_api.json      # Plantilla ComfyUI nativa TRELLIS.2 / Pixal3D (MIT)
 ├── pyproject.toml
 └── README.md
 ```
 
 ---
 
-## Primeros pasos
+## Uso (ejecución en la torre por defecto)
 
-```bash
-python -m venv .venv
-.venv\Scripts\activate
-pip install -e .
+Por defecto `meshforge refine` ejecuta Blender **en remoto en la torre (`bigpc-torre`) por SSH** para no cargar el portátil:
 
-# Inspeccionar un GLB existente
-meshforge inspect ruta/al/modelo.glb
+```powershell
+# 1) Refinar un GLB de TRELLIS.2 enviandolo a la torre (cuando este libre)
+python -m meshforge.cli refine ruta\modelo_F2.glb --preset unity_architecture --ssh-host bigpc-torre
 
-# Abrir el visor comparativo
+# 2) Si el GLB ya esta en la torre (ej. ComfyUI\output\3d\), evitar subirlo por SCP:
+python -m meshforge.cli refine torre_cuadrada.glb --remote-input "D:\IA\ComfyUI_045\ComfyUI\output\3d\v042_m_torre_cuadrada_F2_bf16.glb"
+
+# 3) Lanzar TRELLIS.2 (Receta F2) en ComfyUI de la torre + refine automatico:
+python -m meshforge.cli generate imagen.png --preset unity_architecture
+
+# 4) Ejecutar en la propia torre o servidor GPU en la nube (RunPod/Modal):
+python -m meshforge.cli refine modelo_F2.glb --runner local --preset unity_architecture
+
+# Abrir el visor comparativo High-Poly (A) vs Game-Ready (B)
 python -m http.server 8765 -d viewer
 ```

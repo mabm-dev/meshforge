@@ -40,7 +40,7 @@ def ensure_material_nodes(mat: bpy.types.Material) -> None:
         mat.use_nodes = True
 
 
-def configure_cycles(scene: bpy.types.Scene, prefer_gpu: bool = True, samples: int = 16) -> str:
+def configure_cycles(scene: bpy.types.Scene, prefer_gpu: bool = True, samples: int = 24) -> str:
     scene.render.engine = "CYCLES"
     scene.cycles.samples = samples
     scene.cycles.use_adaptive_sampling = False
@@ -178,8 +178,23 @@ def clean_mesh_geometry(obj: bpy.types.Object, merge_dist: float = 0.0001) -> No
     obj.data.update()
 
 
-def prune_small_components(obj: bpy.types.Object, min_ratio: float = 0.005) -> int:
-    """Elimina islas desconectadas minusculas (esquirlas flotantes/ruido de UDF)."""
+def _fibonacci_sphere_dirs(n: int = 48) -> list[Vector]:
+    dirs = []
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    for i in range(n):
+        y = 1.0 - (i / float(n - 1)) * 2.0
+        r = math.sqrt(max(0.0, 1.0 - y * y))
+        theta = golden * i
+        dirs.append(Vector((math.cos(theta) * r, math.sin(theta) * r, y)).normalized())
+    return dirs
+
+
+def prune_debris_and_enclosed_shells(obj: bpy.types.Object, diag: float, min_ratio: float = 0.004) -> int:
+    """Elimina SOLO islas desconectadas minusculas o cascaras completas 100% encerradas.
+
+    Nunca borra caras sueltas de la cascara principal exterior, por lo que JAMAS
+    abre agujeros en muros, aspilleras ni ventanas.
+    """
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     bm.faces.ensure_lookup_table()
@@ -210,88 +225,51 @@ def prune_small_components(obj: bpy.types.Object, min_ratio: float = 0.005) -> i
         return 0
 
     total_faces = len(bm.faces)
-    threshold = max(12, int(total_faces * min_ratio))
+    threshold = max(16, int(total_faces * min_ratio))
     largest = max(components, key=len)
+
+    # BVH global para detectar cascaras completas 100% encerradas dentro de la principal
+    bvh = BVHTree.FromBMesh(bm)
+    sphere_dirs = _fibonacci_sphere_dirs(32)
+    eps = max(1e-4, diag * 0.0015)
+
     to_delete = []
     for comp in components:
-        if comp is not largest and len(comp) < threshold:
+        if comp is largest:
+            continue
+        if len(comp) < threshold:
+            to_delete.extend(comp)
+            continue
+
+        # Muestrear hasta 40 caras de esta cascara secundaria: si NINGUNA ve el exterior, es cascara interna sellada
+        step = max(1, len(comp) // 40)
+        sample_faces = comp[::step][:40]
+        visible_hits = 0
+        for f in sample_faces:
+            c = f.calc_center_median()
+            for d in sphere_dirs:
+                # Rayo desde fuera (c + d*diag*2) hacia c: si choca con esta cara/cerca de c, es visible desde fuera
+                origin = c + d * (diag * 2.0)
+                hit_loc, _, _, _ = bvh.ray_cast(origin, -d)
+                if hit_loc is not None and (hit_loc - c).length < eps * 6.0:
+                    visible_hits += 1
+                    break
+            if visible_hits > 0:
+                break
+        if visible_hits == 0:
             to_delete.extend(comp)
 
     removed = len(to_delete)
-    if removed > 0:
+    if removed > 0 and removed < int(total_faces * 0.75):
         bmesh.ops.delete(bm, geom=to_delete, context="FACES")
         loose = [v for v in bm.verts if not v.link_faces]
         if loose:
             bmesh.ops.delete(bm, geom=loose, context="VERTS")
         bm.to_mesh(obj.data)
         obj.data.update()
+    else:
+        removed = 0
     bm.free()
-    return removed
-
-
-def _fibonacci_sphere_dirs(n: int = 32) -> list[Vector]:
-    dirs = []
-    golden = math.pi * (3.0 - math.sqrt(5.0))
-    for i in range(n):
-        y = 1.0 - (i / float(n - 1)) * 2.0
-        r = math.sqrt(max(0.0, 1.0 - y * y))
-        theta = golden * i
-        dirs.append(Vector((math.cos(theta) * r, math.sin(theta) * r, y)).normalized())
-    return dirs
-
-
-def cull_sealed_interior_faces(obj: bpy.types.Object, diag: float) -> int:
-    """Elimina capas interiores selladas invisibles (tipicas de RemeshMesh UDF doble pared).
-
-    Una cara se considera interior sellada SOLO si NINGUN rayo saliente de su hemisferio
-    consigue escapar al exterior sin chocar con otra cara de la propia malla.
-    Mantiene patios abiertos, ventanas y huecos visibles desde fuera.
-    """
-    bm = bmesh.new()
-    bm.from_mesh(obj.data)
-    bm.faces.ensure_lookup_table()
-    bm.normal_update()
-    if len(bm.faces) < 100:
-        bm.free()
-        return 0
-
-    bvh = BVHTree.FromBMesh(bm)
-    sphere_dirs = _fibonacci_sphere_dirs(34)
-    eps = max(1e-4, diag * 0.0015)
-
-    occluded_faces = []
-    for f in bm.faces:
-        n = f.normal
-        if n.length_squared < 1e-12:
-            occluded_faces.append(f)
-            continue
-        origin = f.calc_center_median() + n * eps
-        escaped = False
-        # Probar primero la normal exacta (la mayoria de caras exteriores escapan al 1er rayo)
-        if bvh.ray_cast(origin, n)[0] is None:
-            escaped = True
-        else:
-            for d in sphere_dirs:
-                if d.dot(n) > 0.08:
-                    if bvh.ray_cast(origin, d)[0] is None:
-                        escaped = True
-                        break
-        if not escaped:
-            occluded_faces.append(f)
-
-    # Seguridad: nunca eliminar mas del 75% de las caras (proteccion frente a mallas invertidas)
-    if not occluded_faces or len(occluded_faces) > int(len(bm.faces) * 0.75):
-        bm.free()
-        return 0
-
-    removed = len(occluded_faces)
-    bmesh.ops.delete(bm, geom=occluded_faces, context="FACES")
-    loose = [v for v in bm.verts if not v.link_faces]
-    if loose:
-        bmesh.ops.delete(bm, geom=loose, context="VERTS")
-    bm.to_mesh(obj.data)
-    bm.free()
-    obj.data.update()
     return removed
 
 
@@ -303,15 +281,15 @@ def apply_modifier(obj: bpy.types.Object, mod: bpy.types.Modifier) -> None:
 
 
 def run_qem_stages(low_obj: bpy.types.Object, end_target: int, stage_log: list[dict], prefix: str) -> None:
-    """Reduce en etapas progresivas (~4x por paso) para evitar colapso de silueta."""
+    """Reduce en etapas progresivas (~3.5x por paso) para preservar siluetas y almenas."""
     _, _, cur_tris = mesh_poly_tri_counts(low_obj)
     if cur_tris <= end_target:
         return
 
     targets: list[int] = []
     step = cur_tris
-    while step > end_target * 4:
-        step = max(end_target, int(step * 0.25))
+    while step > end_target * 3.5:
+        step = max(end_target, int(step * 0.28))
         targets.append(step)
     if not targets or targets[-1] != end_target:
         targets.append(end_target)
@@ -332,10 +310,6 @@ def run_qem_stages(low_obj: bpy.types.Object, end_target: int, stage_log: list[d
 
 
 def configure_shading(obj: bpy.types.Object, sharp_angle_deg: float) -> None:
-    """Sombreado suave con aristas duras marcadas en esquinas > sharp_angle_deg.
-
-    Evita los gradientes arcoiris en el Normal Map en esquinas de 90 grados.
-    """
     bpy.ops.object.select_all(action="DESELECT")
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
@@ -355,7 +329,6 @@ def build_lowpoly(
     retopo_mode: str,
     planar_angle_deg: float,
     diag: float,
-    cull_interior: bool = True,
 ) -> tuple[bpy.types.Object, list[dict]]:
     low_obj = duplicate_object(high_obj, "LowPoly")
     low_obj.data.materials.clear()
@@ -367,27 +340,17 @@ def build_lowpoly(
     stage_log.append({"stage": "pre_clean", "verts": v, "polys": p, "tris": t})
     log(f"Tras pre-clean: {t:,} tris")
 
-    # 1) Bajada intermedia rapida QEM antes de operaciones costosas
-    mid_target = min(120_000, max(target_faces * 8, 60_000))
+    # 1) Bajada intermedia rapida QEM antes de limpiar cascaras internas completas
+    mid_target = min(150_000, max(target_faces * 5, 80_000))
     if t > mid_target:
         run_qem_stages(low_obj, mid_target, stage_log, "qem_pre")
 
-    # 2) Eliminar esquirlas flotantes y paredes interiores selladas (doble capa UDF)
-    debris = prune_small_components(low_obj, min_ratio=0.005)
-    if debris:
+    # 2) Purgar SOLO esquirlas flotantes y cascaras desconectadas 100% encerradas (cero agujeros)
+    removed = prune_debris_and_enclosed_shells(low_obj, diag, min_ratio=0.004)
+    if removed:
         v, p, t = mesh_poly_tri_counts(low_obj)
-        log(f"Eliminadas {debris:,} caras de esquirlas desconectadas -> {t:,} tris")
-        stage_log.append({"stage": "prune_debris", "removed_faces": debris, "verts": v, "polys": p, "tris": t})
-
-    if cull_interior:
-        culled = cull_sealed_interior_faces(low_obj, diag)
-        if culled:
-            debris_after = prune_small_components(low_obj, min_ratio=0.005)
-            v, p, t = mesh_poly_tri_counts(low_obj)
-            log(f"Eliminadas {culled:,} caras interiores selladas (+{debris_after} residuos) -> {t:,} tris")
-            stage_log.append(
-                {"stage": "cull_sealed_interior", "removed_faces": culled + debris_after, "verts": v, "polys": p, "tris": t}
-            )
+        log(f"Eliminadas {removed:,} caras de cascaras internas/esquirlas -> {t:,} tris")
+        stage_log.append({"stage": "prune_enclosed_shells", "removed_faces": removed, "verts": v, "polys": p, "tris": t})
 
     if retopo_mode == "quad_remesh":
         bpy.ops.object.select_all(action="DESELECT")
@@ -412,7 +375,7 @@ def build_lowpoly(
         stage_log.append({"stage": "quadriflow_shrinkwrap", "verts": v, "polys": p, "tris": t})
     elif retopo_mode == "planar_qem":
         if planar_angle_deg > 0:
-            log(f"Aplicando Planar Decimate ({planar_angle_deg} deg)...")
+            log(f"Aplicando Planar Decimate suave ({planar_angle_deg} deg)...")
             mod_p = low_obj.modifiers.new(name="Planar", type="DECIMATE")
             mod_p.decimate_type = "DISSOLVE"
             mod_p.angle_limit = math.radians(planar_angle_deg)
@@ -427,15 +390,13 @@ def build_lowpoly(
 
             v, p, t = mesh_poly_tri_counts(low_obj)
             stage_log.append({"stage": f"planar_{planar_angle_deg}deg", "verts": v, "polys": p, "tris": t})
-            log(f"Tras planar: {t:,} tris")
-
         run_qem_stages(low_obj, target_faces, stage_log, "qem_final")
     else:
         run_qem_stages(low_obj, target_faces, stage_log, "qem_final")
 
-    clean_mesh_geometry(low_obj, merge_dist=0.00005)
-    sharp_deg = 45.0 if retopo_mode == "planar_qem" else (60.0 if retopo_mode == "staged_qem" else 0.0)
-    configure_shading(low_obj, sharp_angle_deg=sharp_deg)
+    clean_mesh_geometry(low_obj, merge_dist=0.00004)
+    # Sombreado suave puro para que el normal map tangent-space absorba toda la curvatura sin costuras duras
+    configure_shading(low_obj, sharp_angle_deg=0.0)
 
     v, p, t = mesh_poly_tri_counts(low_obj)
     stage_log.append({"stage": "final_lowpoly", "verts": v, "polys": p, "tris": t})
@@ -443,9 +404,9 @@ def build_lowpoly(
     return low_obj, stage_log
 
 
-def unwrap_lowpoly(low_obj: bpy.types.Object, uv_margin: float = 0.004) -> str:
-    """Despliega UVs limpios maximizando densidad de texels y minimizando micro-islas."""
-    log("Desplegando UVs limpios...")
+def unwrap_lowpoly(low_obj: bpy.types.Object, uv_margin: float = 0.0025) -> str:
+    """Despliega UVs limpios priorizando islas grandes contiguas (alta densidad de texels)."""
+    log("Desplegando UVs de alta densidad...")
     bpy.ops.object.select_all(action="DESELECT")
     low_obj.select_set(True)
     bpy.context.view_layer.objects.active = low_obj
@@ -457,9 +418,9 @@ def unwrap_lowpoly(low_obj: bpy.types.Object, uv_margin: float = 0.004) -> str:
     bpy.ops.object.mode_set(mode="EDIT")
     bpy.ops.mesh.select_all(action="SELECT")
     bpy.ops.uv.smart_project(
-        angle_limit=math.radians(72.0),
+        angle_limit=math.radians(66.0),
         island_margin=uv_margin,
-        area_weight=0.5,
+        area_weight=0.75,
         correct_aspect=True,
         scale_to_bounds=True,
     )
@@ -468,7 +429,7 @@ def unwrap_lowpoly(low_obj: bpy.types.Object, uv_margin: float = 0.004) -> str:
     except Exception:
         pass
     bpy.ops.object.mode_set(mode="OBJECT")
-    return "blender_smart_uv_72deg_packed"
+    return "blender_smart_uv_hq_packed"
 
 
 def find_source_channel_socket(mat: bpy.types.Material, channel: str):
@@ -536,7 +497,7 @@ def bake_pass(
     bake.use_cage = False
     bake.cage_extrusion = extrusion
     bake.max_ray_distance = max_ray
-    bake.margin = 12
+    bake.margin = 10
     try:
         bake.margin_type = "EXTEND"
     except Exception:
@@ -656,27 +617,25 @@ def render_side_by_side_preview(
     low_obj: bpy.types.Object,
     out_path: Path,
 ) -> Path:
-    """Renderiza una comparativa visual rapida (izquierda High-Poly, derecha Game-Ready)."""
+    """Renderiza una comparativa visual completa (izquierda High-Poly, derecha Game-Ready)."""
     log("Renderizando comparativa visual High-Poly vs Game-Ready...")
     scene = bpy.context.scene
     scene.render.resolution_x = 1280
-    scene.render.resolution_y = 720
+    scene.render.resolution_y = 800
     scene.render.resolution_percentage = 100
     scene.cycles.samples = 24
     scene.cycles.use_denoising = True
     scene.render.image_settings.file_format = "PNG"
     scene.render.filepath = str(out_path)
 
-    # Fondo estudio neutro
     world = bpy.data.worlds.new("MeshForge_Studio")
     ensure_material_nodes(world)
     bg = world.node_tree.nodes.get("Background")
     if bg:
         bg.inputs["Color"].default_value = (0.08, 0.09, 0.11, 1.0)
-        bg.inputs["Strength"].default_value = 0.8
+        bg.inputs["Strength"].default_value = 0.85
     scene.world = world
 
-    # Separar High-Poly (izq) y Low-Poly (der)
     width = max(high_obj.dimensions.x, high_obj.dimensions.y, 0.2)
     height = max(high_obj.dimensions.z, 0.2)
     gap = width * 0.72
@@ -685,19 +644,17 @@ def render_side_by_side_preview(
     high_obj.location.x = -gap
     low_obj.location.x = gap
 
-    # Camara 3/4 apuntando al centro de ambas piezas
     cam_data = bpy.data.cameras.new("PreviewCam")
-    cam_data.lens = 50
+    cam_data.lens = 45
     cam_obj = bpy.data.objects.new("PreviewCam", cam_data)
     bpy.context.collection.objects.link(cam_obj)
-    dist = max(width * 2.8, height * 2.1)
-    cam_obj.location = Vector((0.0, -dist, height * 0.72))
-    target = Vector((0.0, 0.0, height * 0.48))
+    dist = max(width * 3.8, height * 2.55)
+    cam_obj.location = Vector((0.0, -dist, height * 0.65))
+    target = Vector((0.0, 0.0, height * 0.50))
     direction = (target - cam_obj.location).normalized()
     cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
     scene.camera = cam_obj
 
-    # Luz principal + relleno
     sun_data = bpy.data.lights.new("KeySun", type="SUN")
     sun_data.energy = 3.2
     sun_obj = bpy.data.objects.new("KeySun", sun_data)
@@ -706,7 +663,6 @@ def render_side_by_side_preview(
 
     bpy.ops.render.render(write_still=True)
 
-    # Restaurar posiciones y limpiar camara/luz
     high_obj.location = orig_high_loc
     low_obj.location = orig_low_loc
     bpy.data.objects.remove(cam_obj, do_unlink=True)
@@ -714,8 +670,14 @@ def render_side_by_side_preview(
     return out_path
 
 
-def export_assets(low_obj: bpy.types.Object, out_dir: Path, stem: str, lod_ratios: list[float]) -> dict:
-    log("Exportando GLB + FBX (Unity) + LODs...")
+def export_assets(
+    low_obj: bpy.types.Object,
+    out_dir: Path,
+    stem: str,
+    lod_ratios: list[float],
+    glb_image_format: str = "WEBP",
+) -> dict:
+    log(f"Exportando GLB ({glb_image_format}) + FBX (Unity) + LODs...")
     exports = {}
 
     def select_only(obj: bpy.types.Object):
@@ -725,7 +687,7 @@ def export_assets(low_obj: bpy.types.Object, out_dir: Path, stem: str, lod_ratio
 
     select_only(low_obj)
     glb_path = out_dir / f"{stem}_game_ready.glb"
-    bpy.ops.export_scene.gltf(
+    gltf_kwargs = dict(
         filepath=str(glb_path),
         export_format="GLB",
         use_selection=True,
@@ -734,6 +696,14 @@ def export_assets(low_obj: bpy.types.Object, out_dir: Path, stem: str, lod_ratio
         export_normals=True,
         export_materials="EXPORT",
     )
+    try:
+        bpy.ops.export_scene.gltf(
+            **gltf_kwargs,
+            export_image_format=glb_image_format,
+            export_image_quality=92,
+        )
+    except TypeError:
+        bpy.ops.export_scene.gltf(**gltf_kwargs)
     exports["glb_lod0"] = str(glb_path)
 
     select_only(low_obj)
@@ -800,23 +770,23 @@ def main() -> None:
         high_obj=high_obj,
         target_faces=int(cfg["target_faces"]),
         retopo_mode=cfg["retopo_mode"],
-        planar_angle_deg=float(cfg.get("planar_angle_deg", 4.0)),
+        planar_angle_deg=float(cfg.get("planar_angle_deg", 0.0)),
         diag=diag,
-        cull_interior=bool(cfg.get("cull_interior", True)),
     )
-    uv_engine = unwrap_lowpoly(low_obj, uv_margin=float(cfg.get("uv_margin", 0.004)))
+    uv_engine = unwrap_lowpoly(low_obj, uv_margin=float(cfg.get("uv_margin", 0.0025)))
 
     device_used = configure_cycles(
         bpy.context.scene,
         prefer_gpu=bool(cfg.get("prefer_gpu", True)),
-        samples=int(cfg.get("bake_samples", 16)),
+        samples=int(cfg.get("bake_samples", 24)),
     )
     log(f"Motor Cycles: {device_used}")
 
     tex_size = int(cfg["texture_size"])
     normal_space = cfg.get("normal_space", "opengl")
-    extrusion = diag * float(cfg.get("extrusion_ratio", 0.015))
-    max_ray = diag * float(cfg.get("max_ray_ratio", 0.05))
+    # Raycast ceñido para evitar cruces de rayos dentro de aspilleras y almenas
+    extrusion = diag * float(cfg.get("extrusion_ratio", 0.006))
+    max_ray = diag * float(cfg.get("max_ray_ratio", 0.025))
 
     _, bake_tex_node = setup_bake_target_material(low_obj)
 
@@ -841,12 +811,18 @@ def main() -> None:
 
     ao_path = tex_dir / f"{stem}_ao_geo.png"
     if cfg.get("bake_geo_ao", True):
-        img_ao = make_image("Bake_AO", max(512, tex_size // 2), "Non-Color")
+        img_ao = make_image("Bake_AO", max(512, tex_size // 4), "Non-Color")
         bake_pass(high_obj, low_obj, bake_tex_node, img_ao, "AO", extrusion, max_ray)
         save_image_png(img_ao, ao_path)
 
     build_final_pbr_material(low_obj, albedo_path, orm_path, normal_path)
-    exports = export_assets(low_obj, out_dir, stem, cfg.get("generate_lods", [1.0, 0.5, 0.2]))
+    exports = export_assets(
+        low_obj,
+        out_dir,
+        stem,
+        cfg.get("generate_lods", [1.0, 0.45, 0.18]),
+        glb_image_format=cfg.get("glb_image_format", "WEBP"),
+    )
 
     preview_path = out_dir / f"{stem}_preview_compare.png"
     if cfg.get("render_preview", True):

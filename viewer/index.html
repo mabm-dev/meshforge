@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MeshForge — Visor Comparativo High-Poly vs Game-Ready</title>
+<style>
+  :root { --fondo:#15181e; --panel:#20242c; --texto:#eceef2; --suave:#98a0ae; --acento:#e6a83a; --ok:#4ade80; }
+  html, body { margin:0; height:100%; background:var(--fondo); color:var(--texto); font:14px system-ui, sans-serif; overflow:hidden; }
+  #barra { position:fixed; top:0; left:0; right:0; display:flex; flex-wrap:wrap; gap:8px; align-items:center;
+           padding:10px 14px; background:var(--panel); border-bottom:1px solid #2f3542; z-index:2; }
+  button, label.btn { background:#2d3340; color:var(--texto); border:1px solid #3f4656; border-radius:6px; padding:6px 10px;
+                      cursor:pointer; font:inherit; display:inline-flex; align-items:center; gap:6px; }
+  button.activo { border-color:var(--acento); color:var(--acento); }
+  button:hover, label.btn:hover { background:#373f4f; }
+  input[type=file] { display:none; }
+  .sep { width:1px; height:22px; background:#3f4656; margin:0 2px; }
+  #stats { position:fixed; left:14px; bottom:12px; background:rgba(21,24,30,.85); border:1px solid #2f3542;
+           border-radius:8px; padding:10px 14px; color:var(--suave); z-index:2; line-height:1.5; }
+  #stats strong { color:var(--texto); }
+  #stats .ok { color:var(--ok); font-weight:600; }
+  #drop { position:fixed; inset:0; display:grid; place-items:center; pointer-events:none; z-index:1; }
+  #drop .card { background:rgba(32,36,44,.9); border:1px dashed #4b5568; border-radius:12px; padding:24px 32px;
+                text-align:center; color:var(--suave); }
+  #drop.oculto { display:none; }
+  canvas { display:block; }
+</style>
+</head>
+<body>
+<div id="barra">
+  <label class="btn">Cargar High-Poly (A)<input id="fileA" type="file" accept=".glb,.gltf"></label>
+  <label class="btn">Cargar Game-Ready (B)<input id="fileB" type="file" accept=".glb,.gltf"></label>
+  <span class="sep"></span>
+  <button id="btnA" class="activo">1 · High-Poly (A)</button>
+  <button id="btnB">2 · Game-Ready (B)</button>
+  <span class="sep"></span>
+  <span id="modos"></span>
+  <span class="sep"></span>
+  <span id="vistas"></span>
+</div>
+
+<div id="drop">
+  <div class="card">
+    <div style="font-size:16px;color:#eceef2;margin-bottom:6px;">Arrastra un <strong>.glb</strong> o usa los botones de arriba</div>
+    <div>Compara la salida High-Poly de TRELLIS.2 (A) contra la version optimizada de MeshForge (B) desde la misma camara.</div>
+  </div>
+</div>
+
+<div id="stats">
+  Teclas <strong>1/2</strong> o <strong>Espacio</strong>: alternar A/B · <strong>T/G/N/A</strong>: Textura / Gris / Normales / Alambre
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+const VISTAS = [["3/4",[0.55,0.45,0.75]],["Frente +Z",[0,0.2,1]],["Atras -Z",[0,0.2,-1]],["Derecha +X",[1,0.2,0]],["Izquierda -X",[-1,0.2,0]],["Arriba",[0,1,0.001]]];
+const MODOS = [["t","Textura"],["g","Gris plano"],["n","Normales"],["a","Alambre"]];
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x15181e);
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.01, 1000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+scene.add(new THREE.HemisphereLight(0xffffff, 0x404050, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(3, 5, 4);
+scene.add(sun);
+
+const matGris = new THREE.MeshStandardMaterial({ color: 0xb8b8b8, roughness: 0.9, flatShading: true });
+const matNormales = new THREE.MeshNormalMaterial({ flatShading: true });
+const matAlambre = new THREE.MeshBasicMaterial({ color: 0xe6a83a, wireframe: true });
+
+const slots = { A: null, B: null };
+let activeSlot = "A";
+let modo = "t";
+let cameraFramed = false;
+
+const bModos = MODOS.map(([k, txt]) => {
+  const b = document.createElement("button");
+  b.textContent = txt;
+  b.onclick = () => setModo(k);
+  document.getElementById("modos").appendChild(b);
+  return b;
+});
+VISTAS.forEach(([txt, dir]) => {
+  const b = document.createElement("button");
+  b.textContent = txt;
+  b.onclick = () => {
+    const d = Math.max(camera.position.length(), 1.5);
+    camera.position.set(...dir).setLength(d);
+    controls.target.set(0, 0, 0);
+    controls.update();
+  };
+  document.getElementById("vistas").appendChild(b);
+});
+
+document.getElementById("btnA").onclick = () => showSlot("A");
+document.getElementById("btnB").onclick = () => showSlot("B");
+document.getElementById("fileA").onchange = e => e.target.files[0] && loadFile("A", e.target.files[0]);
+document.getElementById("fileB").onchange = e => e.target.files[0] && loadFile("B", e.target.files[0]);
+
+function updateButtons() {
+  document.getElementById("btnA").classList.toggle("activo", activeSlot === "A");
+  document.getElementById("btnB").classList.toggle("activo", activeSlot === "B");
+  bModos.forEach((b, i) => b.classList.toggle("activo", MODOS[i][0] === modo));
+}
+
+function applyMaterial(obj) {
+  if (!obj) return;
+  obj.traverse(o => {
+    if (!o.isMesh) return;
+    o.material = modo === "t" ? o.userData.original : modo === "g" ? matGris : modo === "n" ? matNormales : matAlambre;
+  });
+}
+
+function setModo(m) {
+  modo = m;
+  if (slots[activeSlot]) applyMaterial(slots[activeSlot].scene);
+  updateButtons();
+}
+
+function updateStats() {
+  const a = slots.A, b = slots.B;
+  const cur = slots[activeSlot];
+  let html = "";
+  if (cur) {
+    html += `<strong>[${activeSlot}] ${cur.name}</strong> · ${cur.faces.toLocaleString("es-ES")} caras · ${cur.sizeMb} MB`;
+  } else {
+    html += `Slot ${activeSlot} vacio`;
+  }
+  if (a && b && a.faces > 0) {
+    const pct = (100 * (1 - b.faces / a.faces)).toFixed(1);
+    const sizePct = (100 * (1 - b.sizeMb / a.sizeMb)).toFixed(1);
+    html += `<br><span class="ok">Reduccion A → B: −${pct}% caras · −${sizePct}% peso</span>`;
+  }
+  document.getElementById("stats").innerHTML = html;
+}
+
+function showSlot(slot) {
+  activeSlot = slot;
+  Object.entries(slots).forEach(([k, v]) => { if (v) v.scene.visible = (k === slot); });
+  if (slots[slot]) applyMaterial(slots[slot].scene);
+  updateButtons();
+  updateStats();
+}
+
+async function loadFile(slot, file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const gltf = await new GLTFLoader().loadAsync(url);
+    let faces = 0;
+    gltf.scene.traverse(o => {
+      if (!o.isMesh) return;
+      o.userData.original = o.material;
+      const g = o.geometry;
+      faces += g.index ? g.index.count / 3 : g.attributes.position.count / 3;
+    });
+    const box = new THREE.Box3().setFromObject(gltf.scene);
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3()).length();
+    gltf.scene.position.sub(center);
+    if (!cameraFramed) {
+      camera.position.set(size * 0.55, size * 0.45, size * 0.75);
+      controls.target.set(0, 0, 0);
+      controls.update();
+      cameraFramed = true;
+    }
+    if (slots[slot]) scene.remove(slots[slot].scene);
+    scene.add(gltf.scene);
+    slots[slot] = { scene: gltf.scene, name: file.name, faces: Math.round(faces), sizeMb: +(file.size / 1048576).toFixed(2) };
+    document.getElementById("drop").classList.add("oculto");
+    showSlot(slot);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => {
+  e.preventDefault();
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+  const target = !slots.A ? "A" : !slots.B ? "B" : activeSlot;
+  loadFile(target, file);
+});
+addEventListener("keydown", e => {
+  if (e.key === "1") showSlot("A");
+  if (e.key === "2") showSlot("B");
+  if (e.code === "Space") { e.preventDefault(); showSlot(activeSlot === "A" ? "B" : "A"); }
+  const m = MODOS.find(([k]) => k === e.key.toLowerCase());
+  if (m) setModo(m[0]);
+});
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+updateButtons();
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+</script>
+</body>
+</html>

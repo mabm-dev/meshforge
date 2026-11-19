@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meshforge"
+version = "0.1.0"
+description = "Pipeline comercial de optimizacion 3D Game-Ready sobre salidas de TRELLIS.2"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary" }
+dependencies = [
+    "httpx>=0.27",
+    "numpy>=1.26",
+    "Pillow>=10.0",
+    "trimesh>=4.4",
+]
+
+[project.optional-dependencies]
+uv = ["xatlas>=0.0.9"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+meshforge = "meshforge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

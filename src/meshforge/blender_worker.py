@@ -40,6 +40,12 @@ MIN_TRIS_LOD = 300
 # (136) iban bien. Va en numero, no en %: al bajar triangulos esas aristas se quedan y el % sube sin motivo.
 XATLAS_MAX_TRIS = 60_000
 XATLAS_MAX_ARISTAS_RARAS = 1_000
+# Plan B para mallas rotas (cuerpos de TRELLIS: miles de trozos y aristas con 3+ caras): si el QEM se queda por encima
+# del objetivo x UMBRAL_ATASCO_QEM, la base se rehace con voxel remesh (malla cerrada y limpia) y se reduce desde ahi.
+# El detalle no se pierde: el bake sigue saliendo del High-Poly original. Voxel = 0,1 % de la diagonal: con el cuerpo
+# de prueba (1,43 m) llego a 25k con 0 aristas raras y lo perdido (p99) bajo de 1,57 % a 0,42 %, en ~60 s mas.
+UMBRAL_ATASCO_QEM = 1.15
+VOXEL_FRACCION_DIAG = 0.001
 
 
 def log(msg: str) -> None:
@@ -411,6 +417,39 @@ def build_lowpoly(
     stage_log.append({"stage": "final_lowpoly", "verts": v, "polys": p, "tris": t})
     log(f"Low-Poly final: {v:,} verts / {t:,} tris")
     return low_obj, stage_log
+
+
+def rehacer_base_con_voxel(
+    high_obj: bpy.types.Object,
+    target_faces: int,
+    diag: float,
+    stage_log: list[dict],
+    fraccion_diag: float = VOXEL_FRACCION_DIAG,
+) -> bpy.types.Object:
+    """Low-Poly a partir de un voxel remesh del High-Poly: cerrado y sin aristas con 3+ caras, asi el QEM si reduce."""
+    low = duplicate_object(high_obj, "LowPoly_voxel")
+    low.data.materials.clear()
+    clean_mesh_geometry(low, merge_dist=0.00008)
+    voxel = max(diag * fraccion_diag, 0.0001)
+    low.data.remesh_voxel_size = voxel
+    low.data.remesh_voxel_adaptivity = 0.0
+    bpy.ops.object.select_all(action="DESELECT")
+    low.select_set(True)
+    bpy.context.view_layer.objects.active = low
+    log(f"Voxel remesh de la base ({voxel * 1000:.2f} mm)...")
+    bpy.ops.object.voxel_remesh()
+    v, p, t = mesh_poly_tri_counts(low)
+    stage_log.append({"stage": "voxel_remesh", "voxel_mm": round(voxel * 1000, 2), "verts": v, "polys": p, "tris": t})
+    run_qem_stages(low, target_faces, stage_log, "qem_voxel")
+    clean_mesh_geometry(low, merge_dist=0.00004)
+    bpy.ops.object.select_all(action="DESELECT")
+    low.select_set(True)
+    bpy.context.view_layer.objects.active = low
+    bpy.ops.object.shade_smooth()
+    v, p, t = mesh_poly_tri_counts(low)
+    stage_log.append({"stage": "final_lowpoly_voxel", "verts": v, "polys": p, "tris": t})
+    log(f"Low-Poly desde voxel: {v:,} verts / {t:,} tris")
+    return low
 
 
 def measure_surface_deviation(high_obj: bpy.types.Object, low_obj: bpy.types.Object, diag: float) -> dict:
@@ -1153,6 +1192,26 @@ def main() -> None:
         planar_angle_deg=float(cfg.get("planar_angle_deg", 0.0)),
         diag=diag,
     )
+    # Plan B: si el QEM se ha atascado (malla rota), se rehace la base con voxel remesh.
+    objetivo = int(cfg["target_faces"])
+    _, _, tris_qem = mesh_poly_tri_counts(low_obj)
+    base_info: dict = {"metodo": "qem"}
+    if bool(cfg.get("voxel_si_atasca", True)) and tris_qem > objetivo * UMBRAL_ATASCO_QEM:
+        log(f"El QEM se ha quedado en {tris_qem:,} tris (objetivo {objetivo:,}): malla rota, se rehace la base con voxel remesh.")
+        t_voxel = time.perf_counter()
+        fraccion = float(cfg.get("voxel_fraccion_diag", VOXEL_FRACCION_DIAG))
+        voxel_obj = rehacer_base_con_voxel(high_obj, objetivo, diag, stage_log, fraccion)
+        _, _, tris_voxel = mesh_poly_tri_counts(voxel_obj)
+        if tris_voxel < tris_qem:
+            bpy.data.objects.remove(low_obj, do_unlink=True)
+            voxel_obj.name = "LowPoly"
+            low_obj = voxel_obj
+            base_info = {"metodo": "voxel", "voxel_mm": round(max(diag * fraccion, 0.0001) * 1000, 2),
+                         "tris_qem_atascado": tris_qem, "segundos": round(time.perf_counter() - t_voxel, 1)}
+        else:
+            bpy.data.objects.remove(voxel_obj, do_unlink=True)
+            base_info = {"metodo": "qem", "voxel_descartado": True, "tris_voxel": tris_voxel}
+
     presupuesto_info = None
     if str(cfg.get("presupuesto", "fijo")) == "auto":
         low_obj, presupuesto_info = ajustar_presupuesto_automatico(high_obj, low_obj, diag, cfg)
@@ -1247,6 +1306,7 @@ def main() -> None:
         "normalization": norm_info,
         "surface_deviation": surface_dev,
         "presupuesto": presupuesto_info or {"modo": "fijo"},
+        "base": base_info,
         "highpoly": {"verts": hp_verts, "polys": hp_polys, "tris": hp_tris},
         "lowpoly": {"verts": lp_verts, "polys": lp_polys, "tris": lp_tris},
         "reduction_pct": round(100.0 * (1.0 - lp_tris / max(1, hp_tris)), 2),

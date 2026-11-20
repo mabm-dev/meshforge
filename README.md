@@ -75,6 +75,13 @@ del modelo, o en 1.500 triángulos. Medido en la torre el 20-nov: la lanza bajar
 escudo, a ~4.500 (el escudo se rompe por debajo de 3.000 y el corte lo evita). Las tolerancias se cambian con las
 claves `tolerancia_*` del config del worker (`presupuesto.py`). Los LOD nunca bajan de 300 triángulos.
 
+## Plan B para mallas rotas (voxel remesh)
+
+Si el QEM se queda por encima del objetivo x 1,15 (típico de cuerpos y monturas de TRELLIS: miles de trozos y aristas
+con 3 o más caras), la base del Low-Poly se rehace con un voxel remesh del 0,1 % de la diagonal y se reduce desde ahí;
+el bake sigue saliendo del original. Torre, 20-nov: cuerpo de Rodrigo 77.254 → 24.923 tris, QA 60 → 92; otro cuerpo
+y dos monturas, de 100-131k a ~25k con QA 89-95. Cuesta 35-75 s más. Las piezas que el QEM ya reduce no cambian.
+
 ## UV con xatlas
 
 Si el Python de Blender encuentra `xatlas` (por ejemplo instalado aparte con

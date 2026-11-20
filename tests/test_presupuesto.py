@@ -81,3 +81,14 @@ def test_si_no_se_puede_bajar_se_queda_el_del_preset():
 def test_el_informe_lleva_la_tolerancia():
     info, _ = _simular(lambda t: (0.001, 0.01), ToleranciaSilueta())
     assert info["tolerancia"]["p99_pct"] == ToleranciaSilueta().p99_pct
+
+
+def test_el_worker_solo_rehace_con_voxel_si_el_qem_se_atasca():
+    """Plan B de mallas rotas: el voxel remesh solo entra si el QEM se queda por encima del objetivo x 1,15,
+    y solo se queda con el resultado si deja menos triangulos. Lectura del codigo: el worker necesita Blender."""
+    from pathlib import Path
+    fuente = (Path(__file__).resolve().parents[1] / "src" / "meshforge" / "blender_worker.py").read_text(encoding="utf-8")
+    assert "UMBRAL_ATASCO_QEM = 1.15" in fuente
+    assert "tris_qem > objetivo * UMBRAL_ATASCO_QEM" in fuente
+    assert "if tris_voxel < tris_qem:" in fuente
+    assert '"base": base_info,' in fuente

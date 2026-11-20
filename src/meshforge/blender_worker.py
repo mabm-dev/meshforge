@@ -13,17 +13,39 @@ en formato .glb / .gltf / .fbx / .obj y produce:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
+
+# Dependencias opcionales del Python de Blender (p. ej. xatlas) instaladas APARTE con
+# `pip install --target <carpeta>`: asi no se toca la instalacion de Blender.
+_DEPS_BLENDER = os.environ.get("MESHFORGE_BLENDER_DEPS", "").strip()
+if _DEPS_BLENDER and os.path.isdir(_DEPS_BLENDER) and _DEPS_BLENDER not in sys.path:
+    sys.path.insert(0, _DEPS_BLENDER)
 
 import bpy
 import bmesh
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+
+
+MIN_TRIS_LOD = 300
+# xatlas va muy lento con mallas rotas: un cuerpo de TRELLIS que el QEM no pudo bajar (77k tris, 5.377 aristas con
+# 3 o mas caras) tardo 361 s con xatlas y 39 s con Smart UV (torre, 20-nov). La lanza (71 de esas aristas) y el escudo
+# (136) iban bien. Va en numero, no en %: al bajar triangulos esas aristas se quedan y el % sube sin motivo.
+XATLAS_MAX_TRIS = 60_000
+XATLAS_MAX_ARISTAS_RARAS = 1_000
+# Plan B para mallas rotas (cuerpos de TRELLIS: miles de trozos y aristas con 3+ caras): si el QEM se queda por encima
+# del objetivo x UMBRAL_ATASCO_QEM, la base se rehace con voxel remesh (malla cerrada y limpia) y se reduce desde ahi.
+# El detalle no se pierde: el bake sigue saliendo del High-Poly original. Voxel = 0,1 % de la diagonal: con el cuerpo
+# de prueba (1,43 m) llego a 25k con 0 aristas raras y lo perdido (p99) bajo de 1,57 % a 0,42 %, en ~60 s mas.
+UMBRAL_ATASCO_QEM = 1.15
+VOXEL_FRACCION_DIAG = 0.001
 
 
 def log(msg: str) -> None:
@@ -397,6 +419,39 @@ def build_lowpoly(
     return low_obj, stage_log
 
 
+def rehacer_base_con_voxel(
+    high_obj: bpy.types.Object,
+    target_faces: int,
+    diag: float,
+    stage_log: list[dict],
+    fraccion_diag: float = VOXEL_FRACCION_DIAG,
+) -> bpy.types.Object:
+    """Low-Poly a partir de un voxel remesh del High-Poly: cerrado y sin aristas con 3+ caras, asi el QEM si reduce."""
+    low = duplicate_object(high_obj, "LowPoly_voxel")
+    low.data.materials.clear()
+    clean_mesh_geometry(low, merge_dist=0.00008)
+    voxel = max(diag * fraccion_diag, 0.0001)
+    low.data.remesh_voxel_size = voxel
+    low.data.remesh_voxel_adaptivity = 0.0
+    bpy.ops.object.select_all(action="DESELECT")
+    low.select_set(True)
+    bpy.context.view_layer.objects.active = low
+    log(f"Voxel remesh de la base ({voxel * 1000:.2f} mm)...")
+    bpy.ops.object.voxel_remesh()
+    v, p, t = mesh_poly_tri_counts(low)
+    stage_log.append({"stage": "voxel_remesh", "voxel_mm": round(voxel * 1000, 2), "verts": v, "polys": p, "tris": t})
+    run_qem_stages(low, target_faces, stage_log, "qem_voxel")
+    clean_mesh_geometry(low, merge_dist=0.00004)
+    bpy.ops.object.select_all(action="DESELECT")
+    low.select_set(True)
+    bpy.context.view_layer.objects.active = low
+    bpy.ops.object.shade_smooth()
+    v, p, t = mesh_poly_tri_counts(low)
+    stage_log.append({"stage": "final_lowpoly_voxel", "verts": v, "polys": p, "tris": t})
+    log(f"Low-Poly desde voxel: {v:,} verts / {t:,} tris")
+    return low
+
+
 def measure_surface_deviation(high_obj: bpy.types.Object, low_obj: bpy.types.Object, diag: float) -> dict:
     """Mide desviacion real de silueta Low-Poly <-> High-Poly con BVHTree (en mm y % de diagonal)."""
     log("Midiendo fidelidad geometrica (desviacion BVH High-Poly <-> Low-Poly)...")
@@ -411,8 +466,10 @@ def measure_surface_deviation(high_obj: bpy.types.Object, low_obj: bpy.types.Obj
     step = max(1, n_verts // 4000)
     dists = []
     mat_w = low_obj.matrix_world
-    for v in mesh.vertices[::step]:
-        world_p = mat_w @ v.co
+    # Blender 5.3: las colecciones de bpy no admiten cortes con paso (`vertices[::step]` da TypeError), se recorre por indice.
+    vertices = mesh.vertices
+    for indice in range(0, n_verts, step):
+        world_p = mat_w @ vertices[indice].co
         _, _, _, d = bvh_high.find_nearest(world_p)
         if d is not None:
             dists.append(float(d))
@@ -435,45 +492,197 @@ def measure_surface_deviation(high_obj: bpy.types.Object, low_obj: bpy.types.Obj
     }
 
 
-def _try_xatlas_unwrap(low_obj: bpy.types.Object) -> bool:
-    """Usa xatlas (MIT) si esta instalado en el Python de Blender para islas ultra-limpias."""
+def _cargar_presupuesto():
+    """presupuesto.py va junto a este fichero (tambien en la torre): se carga por ruta, sin el paquete meshforge."""
+    ruta = Path(__file__).resolve().with_name("presupuesto.py")
+    if not ruta.exists():
+        return None
+    spec = importlib.util.spec_from_file_location("meshforge_presupuesto", ruta)
+    modulo = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = modulo  # las dataclasses lo buscan aqui
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+def _estadisticas_distancias(distancias: list[float], diag: float) -> dict:
+    if not distancias:
+        return {"samples": 0, "mean_mm": 0.0, "p95_mm": 0.0, "p99_mm": 0.0, "mean_pct_diag": 0.0, "p99_pct_diag": 0.0,
+                "max_pct_diag": 0.0}
+    arr = np.asarray(distancias, dtype=np.float64)
+    safe_diag = max(diag, 1e-4)
+    return {
+        "samples": int(len(arr)),
+        "mean_mm": round(float(arr.mean()) * 1000.0, 3),
+        "p95_mm": round(float(np.percentile(arr, 95)) * 1000.0, 3),
+        "p99_mm": round(float(np.percentile(arr, 99)) * 1000.0, 3),
+        "mean_pct_diag": round(float(arr.mean()) / safe_diag * 100.0, 4),
+        "p99_pct_diag": round(float(np.percentile(arr, 99)) / safe_diag * 100.0, 4),
+        "max_pct_diag": round(float(arr.max()) / safe_diag * 100.0, 4),
+    }
+
+
+def _coordenadas(obj: bpy.types.Object, max_muestras: int) -> np.ndarray:
+    malla = obj.data
+    n = len(malla.vertices)
+    cos = np.empty(n * 3, dtype=np.float32)
+    malla.vertices.foreach_get("co", cos)
+    return cos.reshape(-1, 3)[:: max(1, n // max_muestras)]
+
+
+def medir_desviacion_dos_lados(low_obj: bpy.types.Object, diag: float, bvh_alto: BVHTree, muestra_alto: np.ndarray) -> dict:
+    """Desviacion en las DOS direcciones (coordenadas locales: el Low es un duplicado del High, misma transformacion).
+
+    bajo_a_alto: cuanto se aparta la superficie nueva de la original. alto_a_bajo: lo que se ha perdido (una punta,
+    un saliente fino), que la medida de un solo lado no ve.
+    """
+    bajo_a_alto = [d for *_, d in (bvh_alto.find_nearest(c) for c in _coordenadas(low_obj, 6000)) if d is not None]
+    bvh_bajo = BVHTree.FromObject(low_obj, bpy.context.evaluated_depsgraph_get())
+    alto_a_bajo = [d for *_, d in (bvh_bajo.find_nearest(c) for c in muestra_alto) if d is not None]
+    return {"bajo_a_alto": _estadisticas_distancias(bajo_a_alto, diag),
+            "alto_a_bajo": _estadisticas_distancias(alto_a_bajo, diag)}
+
+
+def ajustar_presupuesto_automatico(
+    high_obj: bpy.types.Object,
+    low_obj: bpy.types.Object,
+    diag: float,
+    cfg: dict,
+) -> tuple[bpy.types.Object, dict | None]:
+    """Baja del objetivo del preset mientras la silueta no cambie (ver presupuesto.py). Devuelve el Low elegido."""
+    presupuesto = _cargar_presupuesto()
+    if presupuesto is None:
+        log("Presupuesto automatico: falta presupuesto.py junto al worker; se queda el del preset.")
+        return low_obj, None
+    tol = presupuesto.tolerancia_desde_config(cfg)
+    bvh_alto = BVHTree.FromObject(high_obj, bpy.context.evaluated_depsgraph_get())
+    muestra_alto = _coordenadas(high_obj, 12000)
+    estado = {"actual": low_obj, "candidato": None}
+
+    def probar(objetivo: int):
+        actual = estado["actual"]
+        _, _, tris_actuales = mesh_poly_tri_counts(actual)
+        candidato = duplicate_object(actual, "LowPoly_candidato")
+        mod = candidato.modifiers.new(name="Presupuesto", type="DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = max(0.01, min(0.99, objetivo / float(max(1, tris_actuales))))
+        mod.use_collapse_triangulate = True
+        apply_modifier(candidato, mod)
+        clean_mesh_geometry(candidato, merge_dist=0.00004)
+        bpy.ops.object.select_all(action="DESELECT")
+        candidato.select_set(True)
+        bpy.context.view_layer.objects.active = candidato
+        bpy.ops.object.shade_smooth()
+        estado["candidato"] = candidato
+        _, _, tris = mesh_poly_tri_counts(candidato)
+        desviacion = medir_desviacion_dos_lados(candidato, diag, bvh_alto, muestra_alto)
+        log(f"Presupuesto: {tris:,} tris -> peor media/p99 de silueta "
+            f"{max(desviacion['bajo_a_alto']['mean_pct_diag'], desviacion['alto_a_bajo']['mean_pct_diag'])}% / "
+            f"{max(desviacion['bajo_a_alto']['p99_pct_diag'], desviacion['alto_a_bajo']['p99_pct_diag'])}% de la diagonal")
+        return tris, desviacion
+
+    def resolver(aceptado: bool):
+        candidato = estado["candidato"]
+        if aceptado:
+            bpy.data.objects.remove(estado["actual"], do_unlink=True)
+            candidato.name = "LowPoly"
+            estado["actual"] = candidato
+        else:
+            bpy.data.objects.remove(candidato, do_unlink=True)
+        estado["candidato"] = None
+
+    _, _, tris_iniciales = mesh_poly_tri_counts(low_obj)
+    info = presupuesto.buscar_presupuesto(tris_iniciales, probar, resolver, tol)
+    info["modo"] = "auto"
+    log(f"Presupuesto automatico: {tris_iniciales:,} -> {info['tris_elegidos']:,} tris")
+    return estado["actual"], info
+
+
+def _try_xatlas_unwrap(low_obj: bpy.types.Object, tex_size: int = 2048, padding_px: int = 4) -> bool:
+    """UVMap con xatlas (MIT) si esta disponible: islas mas limpias y atlas mucho mas aprovechado que Smart UV.
+
+    No rehace la malla: triangula (los motores triangulan igual) y escribe la UV de cada esquina en su loop,
+    asi que no se parten vertices por las costuras (sin cortes de sombreado ni grietas al sacar los LOD).
+    El empaquetado usa la resolucion real de la textura para que el margen sea en pixeles de verdad.
+    """
     try:
         import xatlas  # type: ignore
     except ImportError:
         return False
 
-    log("Desplegando UVMap con xatlas (MIT)...")
-    mesh = low_obj.data
-    mesh.calc_loop_triangles()
-    verts = np.array([v.co[:] for v in mesh.vertices], dtype=np.float32)
-    tris = np.array([[lt.vertices[0], lt.vertices[1], lt.vertices[2]] for lt in mesh.loop_triangles], dtype=np.uint32)
-    if len(tris) == 0:
+    bm = bmesh.new()
+    bm.from_mesh(low_obj.data)
+    n_aristas = len(bm.edges)
+    raras = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+    tris_aprox = sum(len(f.verts) - 2 for f in bm.faces)
+    bm.free()
+    if tris_aprox > XATLAS_MAX_TRIS or raras > XATLAS_MAX_ARISTAS_RARAS:
+        log(f"xatlas omitido: {tris_aprox:,} tris y {raras:,} aristas con 3+ caras de {n_aristas:,} "
+            "(malla sin reducir o rota: con xatlas tardaria minutos). Se usa Smart UV.")
         return False
 
-    vmapping, indices, uvs = xatlas.parametrize(verts, tris)
-    new_verts = verts[vmapping]
+    log("Desplegando UVMap con xatlas (MIT)...")
+    tri_mod = low_obj.modifiers.new(name="XatlasTriangulate", type="TRIANGULATE")
+    tri_mod.quad_method = "BEAUTY"
+    tri_mod.ngon_method = "BEAUTY"
+    apply_modifier(low_obj, tri_mod)
 
-    new_mesh = bpy.data.meshes.new(low_obj.data.name + "_xatlas")
-    new_mesh.from_pydata(new_verts.tolist(), [], indices.tolist())
-    uv_layer = new_mesh.uv_layers.new(name="UVMap")
-    uv_data = uv_layer.data
-    for poly in new_mesh.polygons:
-        for loop_idx in poly.loop_indices:
-            v_idx = new_mesh.loops[loop_idx].vertex_index
-            uv_data[loop_idx].uv = (float(uvs[v_idx, 0]), float(uvs[v_idx, 1]))
-    new_mesh.update()
+    mesh = low_obj.data
+    mesh.calc_loop_triangles()
+    n_verts = len(mesh.vertices)
+    n_tris = len(mesh.loop_triangles)
+    if n_tris == 0:
+        return False
 
-    old_mesh = low_obj.data
-    low_obj.data = new_mesh
-    bpy.data.meshes.remove(old_mesh, do_unlink=True)
-    bpy.ops.object.select_all(action="DESELECT")
-    low_obj.select_set(True)
-    bpy.context.view_layer.objects.active = low_obj
-    bpy.ops.object.shade_smooth()
+    verts = np.empty(n_verts * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", verts)
+    verts = verts.reshape(-1, 3)
+    tris = np.empty(n_tris * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("vertices", tris)
+    tris = tris.reshape(-1, 3)
+    loops = np.empty(n_tris * 3, dtype=np.int32)
+    mesh.loop_triangles.foreach_get("loops", loops)
+
+    atlas = xatlas.Atlas()
+    atlas.add_mesh(verts, tris.astype(np.uint32))
+    pack = xatlas.PackOptions()
+    pack.resolution = int(tex_size)
+    pack.padding = int(padding_px)
+    pack.bilinear = True
+    pack.rotate_charts = True
+    atlas.generate(xatlas.ChartOptions(), pack)
+    vmapping, indices, uvs = atlas.get_mesh(0)
+    indices = np.asarray(indices, dtype=np.int64).reshape(-1, 3)
+    if indices.shape != tris.shape:
+        log(f"xatlas devolvio {len(indices)} triangulos para {n_tris}: se usa Smart UV.")
+        return False
+
+    # xatlas conserva el orden de los triangulos; cada esquina de salida apunta a su vertice original.
+    esquinas = np.asarray(vmapping, dtype=np.int64)[indices]
+    if not np.array_equal(esquinas, tris):
+        log("xatlas cambio el orden de las esquinas: se usa Smart UV.")
+        return False
+
+    uv_por_esquina = np.asarray(uvs, dtype=np.float32)[indices].reshape(-1, 2)
+    uv_loops = np.zeros((len(mesh.loops), 2), dtype=np.float32)
+    uv_loops[loops] = uv_por_esquina
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    uv_layer.data.foreach_set("uv", uv_loops.ravel())
+    mesh.update()
+    utilizacion = getattr(atlas, "utilization", None)
+    if utilizacion is not None:
+        try:
+            log(f"xatlas: {atlas.chart_count} islas, aprovechamiento del atlas {100.0 * float(utilizacion[0] if hasattr(utilizacion, '__len__') else utilizacion):.1f}%")
+        except Exception:
+            pass
     return True
 
 
-def unwrap_lowpoly_dual_uv(low_obj: bpy.types.Object, uv_margin: float = 0.0025, create_lightmap_uv2: bool = True) -> tuple[str, list[str]]:
+def unwrap_lowpoly_dual_uv(
+    low_obj: bpy.types.Object,
+    uv_margin: float = 0.0025,
+    create_lightmap_uv2: bool = True,
+    tex_size: int = 2048,
+) -> tuple[str, list[str]]:
     """Genera UVMap (PBR alta densidad) + UVMap_Lightmap (UV2 sin solapamientos para Unity GI)."""
     bpy.ops.object.select_all(action="DESELECT")
     low_obj.select_set(True)
@@ -482,7 +691,9 @@ def unwrap_lowpoly_dual_uv(low_obj: bpy.types.Object, uv_margin: float = 0.0025,
     while low_obj.data.uv_layers:
         low_obj.data.uv_layers.remove(low_obj.data.uv_layers[0])
 
-    if _try_xatlas_unwrap(low_obj):
+    # Margen en pixeles equivalente al de Smart UV (0.0025 de 4096 ~ 10 px), con un minimo de 4.
+    padding_px = max(4, int(round(uv_margin * tex_size)))
+    if _try_xatlas_unwrap(low_obj, tex_size=tex_size, padding_px=padding_px):
         engine = "xatlas_mit"
     else:
         log("Desplegando UVMap de alta densidad (Blender Smart UV)...")
@@ -923,13 +1134,15 @@ def export_assets(
     exports["fbx_lod0"] = str(fbx_path)
 
     lod_stats = []
+    _, _, tris_lod0 = mesh_poly_tri_counts(low_obj)
     for idx, ratio in enumerate(lod_ratios):
         if idx == 0 or ratio >= 0.99:
             continue
         lod_obj = duplicate_object(low_obj, f"{stem}_LOD{idx}")
         mod = lod_obj.modifiers.new(name=f"LOD{idx}", type="DECIMATE")
         mod.decimate_type = "COLLAPSE"
-        mod.ratio = ratio
+        # Nunca por debajo de MIN_TRIS_LOD: con el presupuesto automatico el LOD0 ya puede ser pequeno.
+        mod.ratio = max(ratio, min(0.95, MIN_TRIS_LOD / float(max(1, tris_lod0))))
         mod.use_collapse_triangulate = True
         apply_modifier(lod_obj, mod)
         select_only(lod_obj)
@@ -979,13 +1192,49 @@ def main() -> None:
         planar_angle_deg=float(cfg.get("planar_angle_deg", 0.0)),
         diag=diag,
     )
+    # Plan B: si el QEM se ha atascado (malla rota), se rehace la base con voxel remesh.
+    objetivo = int(cfg["target_faces"])
+    _, _, tris_qem = mesh_poly_tri_counts(low_obj)
+    base_info: dict = {"metodo": "qem"}
+    if bool(cfg.get("voxel_si_atasca", True)) and tris_qem > objetivo * UMBRAL_ATASCO_QEM:
+        log(f"El QEM se ha quedado en {tris_qem:,} tris (objetivo {objetivo:,}): malla rota, se rehace la base con voxel remesh.")
+        t_voxel = time.perf_counter()
+        fraccion = float(cfg.get("voxel_fraccion_diag", VOXEL_FRACCION_DIAG))
+        voxel_obj = rehacer_base_con_voxel(high_obj, objetivo, diag, stage_log, fraccion)
+        _, _, tris_voxel = mesh_poly_tri_counts(voxel_obj)
+        if tris_voxel < tris_qem:
+            bpy.data.objects.remove(low_obj, do_unlink=True)
+            voxel_obj.name = "LowPoly"
+            low_obj = voxel_obj
+            base_info = {"metodo": "voxel", "voxel_mm": round(max(diag * fraccion, 0.0001) * 1000, 2),
+                         "tris_qem_atascado": tris_qem, "segundos": round(time.perf_counter() - t_voxel, 1)}
+        else:
+            bpy.data.objects.remove(voxel_obj, do_unlink=True)
+            base_info = {"metodo": "qem", "voxel_descartado": True, "tris_voxel": tris_voxel}
+
+    presupuesto_info = None
+    if str(cfg.get("presupuesto", "fijo")) == "auto":
+        low_obj, presupuesto_info = ajustar_presupuesto_automatico(high_obj, low_obj, diag, cfg)
+        if presupuesto_info is not None:
+            _, _, tris_final = mesh_poly_tri_counts(low_obj)
+            stage_log.append({"stage": "presupuesto_auto", "tris": tris_final})
+
     surface_dev = measure_surface_deviation(high_obj, low_obj, diag)
-    log(f"Desviacion silueta: media={surface_dev['mean_pct_diag']}% diag | p99={surface_dev['p99_pct_diag']}% diag")
+    # Tambien en la otra direccion (High -> Low): lo que se ha perdido, que la medida de un solo lado no ve.
+    dos_lados = medir_desviacion_dos_lados(
+        low_obj, diag, BVHTree.FromObject(high_obj, bpy.context.evaluated_depsgraph_get()), _coordenadas(high_obj, 12000)
+    )
+    surface_dev["high_to_low_mean_pct_diag"] = dos_lados["alto_a_bajo"]["mean_pct_diag"]
+    surface_dev["high_to_low_p99_pct_diag"] = dos_lados["alto_a_bajo"]["p99_pct_diag"]
+    surface_dev["high_to_low_max_pct_diag"] = dos_lados["alto_a_bajo"]["max_pct_diag"]
+    log(f"Desviacion silueta: media={surface_dev['mean_pct_diag']}% diag | p99={surface_dev['p99_pct_diag']}% diag | "
+        f"High->Low p99={surface_dev['high_to_low_p99_pct_diag']}% diag")
 
     uv_engine, uv_channels = unwrap_lowpoly_dual_uv(
         low_obj,
         uv_margin=float(cfg.get("uv_margin", 0.0025)),
         create_lightmap_uv2=bool(cfg.get("create_lightmap_uv2", True)),
+        tex_size=int(cfg["texture_size"]),
     )
 
     device_used = configure_cycles(
@@ -1056,6 +1305,8 @@ def main() -> None:
         "uv_channels": uv_channels,
         "normalization": norm_info,
         "surface_deviation": surface_dev,
+        "presupuesto": presupuesto_info or {"modo": "fijo"},
+        "base": base_info,
         "highpoly": {"verts": hp_verts, "polys": hp_polys, "tris": hp_tris},
         "lowpoly": {"verts": lp_verts, "polys": lp_polys, "tris": lp_tris},
         "reduction_pct": round(100.0 * (1.0 - lp_tris / max(1, hp_tris)), 2),

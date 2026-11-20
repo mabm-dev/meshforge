@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 from meshforge.presets import AssetPreset, PRESETS
+from meshforge.presupuesto import MODOS_PRESUPUESTO
 from meshforge.qa import evaluate_asset_quality
 from meshforge.remote_runner import RemoteTowerConfig, run_blender_remote
 from meshforge.textures import (
@@ -151,12 +152,18 @@ def refine_asset(
     blender_path: str | None = None,
     remote_config: RemoteTowerConfig | None = None,
     prefer_gpu: bool = True,
+    presupuesto: str = "fijo",
 ) -> dict:
-    """Ejecuta el pipeline completo High-Poly -> Game-Ready + post-proceso PBR + Quality Gate 0-100."""
+    """Ejecuta el pipeline completo High-Poly -> Game-Ready + post-proceso PBR + Quality Gate 0-100.
+
+    presupuesto="auto": el objetivo del preset es el maximo y se baja mientras la silueta no cambie (presupuesto.py).
+    """
     if preset_name not in PRESETS:
         raise ValueError(f"Preset desconocido: {preset_name!r}. Opciones: {list(PRESETS)}")
     if runner not in ("ssh", "local"):
         raise ValueError(f"Runner invalido: {runner!r}. Usa 'ssh' (torre) o 'local'.")
+    if presupuesto not in MODOS_PRESUPUESTO:
+        raise ValueError(f"Presupuesto invalido: {presupuesto!r}. Opciones: {list(MODOS_PRESUPUESTO)}")
 
     in_path = Path(input_path).resolve()
     if runner == "local" or not (remote_config and remote_config.remote_input_path):
@@ -183,6 +190,7 @@ def refine_asset(
         "prefer_gpu": prefer_gpu,
         "bake_geo_ao": True,
         "create_lightmap_uv2": True,
+        "presupuesto": presupuesto,
     }
 
     if runner == "ssh":

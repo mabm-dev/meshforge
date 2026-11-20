@@ -61,6 +61,13 @@ def evaluate_asset_quality(report: dict, target_faces: int) -> dict:
         if p99_pct > 1.8:
             score -= min(15.0, (p99_pct - 1.8) * 10.0)
             warnings.append(f"Picos de desviacion (p99={p99_pct:.2f}%): revisar almenas o salientes finos.")
+        # Direccion High -> Low (si el worker la midio): salientes o piezas que el Low-Poly ha perdido.
+        if "high_to_low_p99_pct_diag" in dev:
+            perdido_p99 = float(dev["high_to_low_p99_pct_diag"])
+            checks["surface_lost_p99_pct"] = perdido_p99
+            if perdido_p99 > 1.8:
+                score -= min(15.0, (perdido_p99 - 1.8) * 10.0)
+                warnings.append(f"El Low-Poly ha perdido partes del original (p99={perdido_p99:.2f}% de diagonal).")
 
     # 3. Cobertura util del atlas UV
     albedo_p = report.get("textures", {}).get("albedo")

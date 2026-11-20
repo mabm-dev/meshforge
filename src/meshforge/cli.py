@@ -9,6 +9,7 @@ from meshforge.batch import run_batch
 from meshforge.comfy_launcher import DEFAULT_COMFY_URL, TrellisF2Config, run_trellis_generation
 from meshforge.pipeline import inspect_mesh, plan_refinement, refine_asset
 from meshforge.presets import PRESETS
+from meshforge.presupuesto import MODOS_PRESUPUESTO
 from meshforge.qa import evaluate_asset_quality
 from meshforge.remote_runner import (
     DEFAULT_REMOTE_BLENDER,
@@ -53,6 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_refine.add_argument("--ssh-key", default=DEFAULT_SSH_KEY)
     p_refine.add_argument("--remote-input", default=None, help="Ruta ya existente del archivo en la torre.")
     p_refine.add_argument("--faces", type=int, default=None, help="Sobrescribir objetivo de triangulos.")
+    p_refine.add_argument("--presupuesto", choices=MODOS_PRESUPUESTO, default="fijo",
+                          help="fijo: el objetivo del preset; auto: bajar mientras la silueta no cambie (el preset es el maximo).")
     p_refine.add_argument("--tex-size", type=int, default=None, help="Resolucion de bake PBR (1024, 2048, 4096).")
     p_refine.add_argument("--downsample-tex", type=int, default=None, help="Supersampling: reducir texturas finales (ej. 4096 -> 2048).")
     p_refine.add_argument("--delight", type=float, default=0.0, help="Intensidad de delighting en Albedo (0.0 a 1.0, recomendado 0.25).")
@@ -140,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
             blender_path=args.blender,
             remote_config=remote_cfg,
             prefer_gpu=not args.cpu,
+            presupuesto=args.presupuesto,
         )
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0

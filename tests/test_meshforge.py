@@ -188,3 +188,10 @@ def test_build_trellis_workflow_with_qem_edge_weights():
     assert "322" in flow and "md318" in flow
     assert flow["186"]["inputs"]["placement_mode"] == "qem"
     assert "246" not in flow
+
+
+def test_blender_worker_sin_cortes_con_paso_en_colecciones_bpy():
+    """Blender 5.3: `mesh.vertices[::paso]` da TypeError (bpy_prop_collection no admite pasos). Visto en la torre el 20-nov."""
+    import re
+    fuente = (Path(__file__).resolve().parents[1] / "src" / "meshforge" / "blender_worker.py").read_text(encoding="utf-8")
+    assert not re.search(r"\.(vertices|polygons|edges|loops|faces)\[[^\]]*::", fuente)

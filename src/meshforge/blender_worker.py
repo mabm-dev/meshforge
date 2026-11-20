@@ -411,8 +411,10 @@ def measure_surface_deviation(high_obj: bpy.types.Object, low_obj: bpy.types.Obj
     step = max(1, n_verts // 4000)
     dists = []
     mat_w = low_obj.matrix_world
-    for v in mesh.vertices[::step]:
-        world_p = mat_w @ v.co
+    # Blender 5.3: las colecciones de bpy no admiten cortes con paso (`vertices[::step]` da TypeError), se recorre por indice.
+    vertices = mesh.vertices
+    for indice in range(0, n_verts, step):
+        world_p = mat_w @ vertices[indice].co
         _, _, _, d = bvh_high.find_nearest(world_p)
         if d is not None:
             dists.append(float(d))

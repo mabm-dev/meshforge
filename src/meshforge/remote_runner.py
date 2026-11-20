@@ -154,6 +154,10 @@ def run_blender_remote(
             _run_scp(remote, [str(input_path), f"{remote.ssh_host}:{remote_input}"], "subir archivo 3D a la torre")
 
         _run_scp(remote, [str(worker_script), f"{remote.ssh_host}:{remote_worker}"], "subir blender_worker.py")
+        presupuesto_py = Path(worker_script).with_name("presupuesto.py")
+        if presupuesto_py.exists():
+            remote_presupuesto = remote_worker.rsplit("\\", 1)[0] + "\\presupuesto.py"
+            _run_scp(remote, [str(presupuesto_py), f"{remote.ssh_host}:{remote_presupuesto}"], "subir presupuesto.py")
 
         remote_config = dict(config)
         remote_config["input_path"] = remote_input

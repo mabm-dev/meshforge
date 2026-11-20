@@ -66,6 +66,22 @@ python -m http.server 8765 -d viewer
 
 ---
 
+## Triángulos automáticos (`--presupuesto auto`)
+
+Con `--presupuesto auto` el objetivo del preset es el **máximo**: MeshForge baja de ahí (cada paso al 65 %) mientras la
+silueta no cambie, midiendo la desviación entre el High-Poly y cada candidato **en las dos direcciones** (superficie
+inventada y salientes perdidos). Se para en el primer candidato que pasa de p99 0,20 % o media 0,05 % de la diagonal
+del modelo, o en 1.500 triángulos. Medido en la torre el 20-nov: la lanza bajaría a ~1.900 triángulos; el casco y el
+escudo, a ~4.500 (el escudo se rompe por debajo de 3.000 y el corte lo evita). Las tolerancias se cambian con las
+claves `tolerancia_*` del config del worker (`presupuesto.py`). Los LOD nunca bajan de 300 triángulos.
+
+## UV con xatlas
+
+Si el Python de Blender encuentra `xatlas` (por ejemplo instalado aparte con
+`pip install --target <carpeta> xatlas` y `MESHFORGE_BLENDER_DEPS=<carpeta>`), el UVMap se hace con xatlas empaquetando
+a la resolución real de la textura, sin partir la malla por las costuras. Con la lanza de la prueba, el atlas pasó de
+aprovechar el 33 % al 59 % (QA 87 → 100).
+
 ## Licencias Comerciales (UE / España)
 
 Núcleo 100% apto para uso comercial y venta como software/plugin:

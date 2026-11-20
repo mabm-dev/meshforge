@@ -1,4 +1,4 @@
-"""Diagnostico y orquestador principal del pipeline High-Poly -> Game-Ready."""
+"""Diagnostico y orquestador principal del pipeline High-Poly -> Game-Ready (Opcion A)."""
 
 from __future__ import annotations
 
@@ -11,8 +11,14 @@ import subprocess
 import tempfile
 
 from meshforge.presets import AssetPreset, PRESETS
+from meshforge.qa import evaluate_asset_quality
 from meshforge.remote_runner import RemoteTowerConfig, run_blender_remote
-from meshforge.textures import pack_unity_mask_map
+from meshforge.textures import (
+    delight_albedo,
+    generate_pbr_contact_sheet,
+    pack_unity_mask_map,
+    resize_normal_map_unit,
+)
 
 
 @dataclass
@@ -82,7 +88,7 @@ def inspect_mesh(path: str | Path) -> MeshStats:
 
 
 def plan_refinement(input_path: str | Path, preset_name: str = "unity_architecture") -> dict:
-    """Genera el plan de refinado y diagnostico para un GLB de entrada."""
+    """Genera el plan de refinado y diagnostico para un archivo 3D de entrada."""
     if preset_name not in PRESETS:
         raise ValueError(f"Preset desconocido: {preset_name!r}. Opciones: {list(PRESETS)}")
 
@@ -91,8 +97,8 @@ def plan_refinement(input_path: str | Path, preset_name: str = "unity_architectu
 
     stages: list[int] = []
     current = stats.faces
-    while current > preset.target_faces * 4:
-        current = max(preset.target_faces, current // 4)
+    while current > preset.target_faces * 3.5:
+        current = max(preset.target_faces, int(current * 0.28))
         stages.append(current)
     if not stages or stages[-1] != preset.target_faces:
         stages.append(preset.target_faces)
@@ -105,19 +111,48 @@ def plan_refinement(input_path: str | Path, preset_name: str = "unity_architectu
     }
 
 
+def write_unity_manifest(out_dir: Path, stem: str, report: dict) -> Path:
+    """Escribe `meshforge_manifest.json` para que MeshForgeAutoImporter.cs monte el Prefab en 1 clic."""
+    def rel(path_str: str | None) -> str:
+        if not path_str:
+            return ""
+        try:
+            return str(Path(path_str).resolve().relative_to(out_dir.resolve())).replace("\\", "/")
+        except ValueError:
+            return Path(path_str).name
+
+    exports = report.get("exports", {})
+    textures = report.get("textures", {})
+    manifest = {
+        "stem": stem,
+        "fbx_lod0": rel(exports.get("fbx_lod0")),
+        "fbx_lods": [rel(lod.get("fbx")) for lod in exports.get("lods", []) if lod.get("fbx")],
+        "collider_fbx": rel(exports.get("collider_fbx")),
+        "albedo": rel(textures.get("albedo")),
+        "normal": rel(textures.get("normal")),
+        "unity_mask_map": rel(textures.get("unity_mask_map")),
+        "orm": rel(textures.get("orm")),
+    }
+    dest = out_dir / "meshforge_manifest.json"
+    dest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return dest
+
+
 def refine_asset(
     input_path: str | Path,
     output_dir: str | Path,
     preset_name: str = "unity_architecture",
-    runner: str = "ssh",  # "ssh" (torre por defecto) | "local" (en la propia torre o cloud GPU)
+    runner: str = "ssh",  # "ssh" (torre por defecto) | "local" (en la propia torre o PC del cliente)
     target_faces: int | None = None,
     texture_size: int | None = None,
+    downsample_tex_to: int | None = None,
+    delight_strength: float = 0.0,
     target_height_m: float | None = None,
     blender_path: str | None = None,
     remote_config: RemoteTowerConfig | None = None,
     prefer_gpu: bool = True,
 ) -> dict:
-    """Ejecuta el pipeline completo High-Poly -> Game-Ready (en la torre por SSH o en local)."""
+    """Ejecuta el pipeline completo High-Poly -> Game-Ready + post-proceso PBR + Quality Gate 0-100."""
     if preset_name not in PRESETS:
         raise ValueError(f"Preset desconocido: {preset_name!r}. Opciones: {list(PRESETS)}")
     if runner not in ("ssh", "local"):
@@ -133,18 +168,21 @@ def refine_asset(
     preset = PRESETS[preset_name]
     worker = Path(__file__).with_name("blender_worker.py").resolve()
     input_size_mb = round(in_path.stat().st_size / (1024 * 1024), 2) if in_path.exists() else 0.0
+    effective_faces = int(target_faces or preset.target_faces)
+    effective_tex = int(texture_size or preset.texture_size)
 
     base_config = {
         "stem": in_path.stem,
-        "target_faces": int(target_faces or preset.target_faces),
+        "target_faces": effective_faces,
         "retopo_mode": preset.retopo_mode,
         "planar_angle_deg": preset.planar_angle_deg,
-        "texture_size": int(texture_size or preset.texture_size),
+        "texture_size": effective_tex,
         "normal_space": preset.normal_space,
         "generate_lods": list(preset.generate_lods),
         "target_height_m": target_height_m,
         "prefer_gpu": prefer_gpu,
         "bake_geo_ao": True,
+        "create_lightmap_uv2": True,
     }
 
     if runner == "ssh":
@@ -181,23 +219,49 @@ def refine_asset(
                 "--config",
                 str(cfg_path),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
             if proc.returncode != 0 or not res_path.exists():
                 tail = (proc.stderr or proc.stdout or "")[-2500:]
                 raise RuntimeError(f"Fallo Blender worker (exit={proc.returncode}):\n{tail}")
             report = json.loads(res_path.read_text(encoding="utf-8"))
             report["runner"] = "local"
 
-    # Empaquetado Unity Mask Map (R=Metallic, G=AO, B=0, A=Smoothness)
-    if preset.pack_unity_mask and report.get("textures", {}).get("orm"):
-        mask_path = out_dir / "textures" / f"{in_path.stem}_unity_mask_map.png"
-        pack_unity_mask_map(
-            orm_path=report["textures"]["orm"],
-            output_path=mask_path,
-            ao_geo_path=report["textures"].get("ao_geo"),
-        )
-        report["textures"]["unity_mask_map"] = str(mask_path)
+    textures = report.setdefault("textures", {})
 
+    # 1. Delighting suave opcional sobre Albedo
+    if delight_strength > 0.0 and textures.get("albedo") and Path(textures["albedo"]).exists():
+        delight_albedo(textures["albedo"], strength=delight_strength)
+        report["delight_strength"] = delight_strength
+
+    # 2. Supersampling opcional (ej. hornear a 4K y entregar 2K con normal map renormalizado)
+    if downsample_tex_to and downsample_tex_to < effective_tex:
+        from PIL import Image
+
+        for key in ("albedo", "orm"):
+            p = textures.get(key)
+            if p and Path(p).exists():
+                Image.open(p).resize((downsample_tex_to, downsample_tex_to), Image.Resampling.LANCZOS).save(p)
+        if textures.get("normal") and Path(textures["normal"]).exists():
+            resize_normal_map_unit(textures["normal"], downsample_tex_to)
+        report["downsampled_texture_size"] = downsample_tex_to
+
+    # 3. Unity Mask Map (ORM ya trae AO geometrico fusionado desde Blender, asi que no duplicamos AO)
+    if preset.pack_unity_mask and textures.get("orm") and Path(textures["orm"]).exists():
+        mask_path = out_dir / "textures" / f"{in_path.stem}_unity_mask_map.png"
+        pack_unity_mask_map(orm_path=textures["orm"], output_path=mask_path, ao_geo_path=None)
+        textures["unity_mask_map"] = str(mask_path)
+
+    # 4. Hoja de contacto 2x2 de mapas PBR para inspeccion visual inmediata
+    if all(textures.get(k) and Path(textures[k]).exists() for k in ("albedo", "normal", "orm")):
+        sheet_path = out_dir / "textures" / f"{in_path.stem}_pbr_sheet.png"
+        generate_pbr_contact_sheet(textures["albedo"], textures["normal"], textures["orm"], sheet_path)
+        textures["contact_sheet"] = str(sheet_path)
+
+    # 5. Manifiesto para Unity Auto-Importer
+    manifest_path = write_unity_manifest(out_dir, in_path.stem, report)
+    report.setdefault("exports", {})["unity_manifest"] = str(manifest_path)
+
+    # 6. Metricas de peso + Quality Gate automatico (Score 0-100)
     glb_out = Path(report["exports"]["glb_lod0"])
     out_size_mb = round(glb_out.stat().st_size / (1024 * 1024), 2) if glb_out.exists() else 0.0
     report["preset"] = preset_name
@@ -206,6 +270,7 @@ def refine_asset(
         "output_glb_mb": out_size_mb,
         "size_reduction_pct": round(100.0 * (1.0 - out_size_mb / max(0.01, input_size_mb)), 2) if input_size_mb else None,
     }
+    report["qa"] = evaluate_asset_quality(report, target_faces=effective_faces)
 
     report_path = out_dir / f"{in_path.stem}_report.json"
     save_report(report, report_path)

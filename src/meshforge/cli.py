@@ -1,15 +1,22 @@
-"""CLI principal de MeshForge."""
+"""CLI principal de MeshForge (Opcion A: Optimizador Universal 3D High-Poly -> Game-Ready)."""
 
 import argparse
 import json
 import sys
 from pathlib import Path
 
+from meshforge.batch import run_batch
 from meshforge.comfy_launcher import DEFAULT_COMFY_URL, TrellisF2Config, run_trellis_generation
 from meshforge.pipeline import inspect_mesh, plan_refinement, refine_asset
 from meshforge.presets import PRESETS
-from meshforge.remote_runner import DEFAULT_REMOTE_BLENDER, DEFAULT_SSH_HOST, DEFAULT_SSH_KEY, RemoteTowerConfig
-
+from meshforge.qa import evaluate_asset_quality
+from meshforge.remote_runner import (
+    DEFAULT_REMOTE_BLENDER,
+    DEFAULT_SSH_HOST,
+    DEFAULT_SSH_KEY,
+    RemoteTowerConfig,
+    check_tower_gpu_status,
+)
 
 DEFAULT_TEMPLATE = Path(__file__).resolve().parents[2] / "workflows" / "trellis2_una_imagen_api.json"
 
@@ -17,7 +24,7 @@ DEFAULT_TEMPLATE = Path(__file__).resolve().parents[2] / "workflows" / "trellis2
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="meshforge",
-        description="MeshForge: lanza TRELLIS.2 y/o convierte sus salidas high-poly en assets Game-Ready.",
+        description="MeshForge: optimizador universal High-Poly (GLB/FBX/OBJ) -> Game-Ready (Unity/Unreal/Godot).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -28,28 +35,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("input", help="Ruta al archivo 3D high-poly.")
     p_plan.add_argument("--preset", default="unity_architecture", choices=list(PRESETS.keys()))
 
-    p_refine = sub.add_parser("refine", help="Ejecuta el pipeline High-Poly -> Game-Ready (por defecto en la torre por SSH).")
-    p_refine.add_argument("input", help="Ruta local al GLB/OBJ/FBX (o nombre base si usas --remote-input).")
+    p_qa = sub.add_parser("qa", help="Evalua la nota Quality Gate (0-100) sobre un report.json existente.")
+    p_qa.add_argument("report_json", help="Ruta a *_report.json generado por MeshForge.")
+    p_qa.add_argument("--target-faces", type=int, default=25_000)
+
+    p_status = sub.add_parser("tower-status", help="Comprueba si las GPUs de la torre estan libres.")
+    p_status.add_argument("--ssh-host", default=DEFAULT_SSH_HOST)
+    p_status.add_argument("--ssh-key", default=DEFAULT_SSH_KEY)
+    p_status.add_argument("--max-vram-mb", type=int, default=2500)
+
+    p_refine = sub.add_parser("refine", help="Convierte cualquier malla High-Poly en un pack Game-Ready completo.")
+    p_refine.add_argument("input", help="Ruta local al GLB/FBX/OBJ (o nombre base si usas --remote-input).")
     p_refine.add_argument("-o", "--out", default=None, help="Carpeta de salida (por defecto: output/<nombre>).")
     p_refine.add_argument("--preset", default="unity_architecture", choices=list(PRESETS.keys()))
-    p_refine.add_argument("--runner", choices=("ssh", "local"), default="ssh", help="Donde ejecutar Blender (por defecto: ssh en la torre).")
-    p_refine.add_argument("--ssh-host", default=DEFAULT_SSH_HOST, help=f"Host SSH de la torre (por defecto: {DEFAULT_SSH_HOST}).")
-    p_refine.add_argument("--ssh-key", default=DEFAULT_SSH_KEY, help="Clave privada SSH hacia la torre.")
-    p_refine.add_argument("--remote-input", default=None, help="Ruta ya existente del GLB en la torre (evita subirlo por SCP).")
+    p_refine.add_argument("--runner", choices=("ssh", "local"), default="ssh", help="Donde ejecutar Blender (por defecto: ssh en torre).")
+    p_refine.add_argument("--ssh-host", default=DEFAULT_SSH_HOST)
+    p_refine.add_argument("--ssh-key", default=DEFAULT_SSH_KEY)
+    p_refine.add_argument("--remote-input", default=None, help="Ruta ya existente del archivo en la torre.")
     p_refine.add_argument("--faces", type=int, default=None, help="Sobrescribir objetivo de triangulos.")
-    p_refine.add_argument("--tex-size", type=int, default=None, help="Resolucion de texturas PBR (1024, 2048).")
+    p_refine.add_argument("--tex-size", type=int, default=None, help="Resolucion de bake PBR (1024, 2048, 4096).")
+    p_refine.add_argument("--downsample-tex", type=int, default=None, help="Supersampling: reducir texturas finales (ej. 4096 -> 2048).")
+    p_refine.add_argument("--delight", type=float, default=0.0, help="Intensidad de delighting en Albedo (0.0 a 1.0, recomendado 0.25).")
     p_refine.add_argument("--height-m", type=float, default=None, help="Normalizar altura final en metros.")
-    p_refine.add_argument("--blender", default=None, help=f"Ruta explicita a blender.exe (remoto por defecto: {DEFAULT_REMOTE_BLENDER}).")
+    p_refine.add_argument("--blender", default=None, help=f"Ruta explicita a blender.exe (remoto: {DEFAULT_REMOTE_BLENDER}).")
+    p_refine.add_argument("--keep-remote", action="store_true", help="No borrar la carpeta temporal en la torre al terminar.")
+    p_refine.add_argument("--force-tower", action="store_true", help="Ignorar la comprobacion de GPU libre en la torre.")
     p_refine.add_argument("--cpu", action="store_true", help="Forzar Cycles en CPU en vez de GPU.")
 
-    p_gen = sub.add_parser("generate", help="Lanza TRELLIS.2 (Receta F2) en ComfyUI de la torre y aplica refine.")
+    p_batch = sub.add_parser("batch", help="Procesa una carpeta entera de archivos 3D con cache y galeria HTML.")
+    p_batch.add_argument("input_dir", help="Carpeta con archivos .glb/.fbx/.obj.")
+    p_batch.add_argument("-o", "--out", default="output/batch", help="Carpeta de salida del lote.")
+    p_batch.add_argument("--preset", default="unity_architecture", choices=list(PRESETS.keys()))
+    p_batch.add_argument("--runner", choices=("ssh", "local"), default="ssh")
+    p_batch.add_argument("--ssh-host", default=DEFAULT_SSH_HOST)
+    p_batch.add_argument("--ssh-key", default=DEFAULT_SSH_KEY)
+    p_batch.add_argument("--faces", type=int, default=None)
+    p_batch.add_argument("--tex-size", type=int, default=None)
+    p_batch.add_argument("--delight", type=float, default=0.0)
+    p_batch.add_argument("--no-cache", action="store_true")
+    p_batch.add_argument("--force-tower", action="store_true")
+
+    p_gen = sub.add_parser("generate", help="[Opcional] Lanza TRELLIS.2 en ComfyUI y aplica refine.")
     p_gen.add_argument("image", help="Imagen de entrada (PNG/JPG/WEBP).")
-    p_gen.add_argument("-o", "--out", default=None, help="Carpeta de salida.")
+    p_gen.add_argument("-o", "--out", default=None)
     p_gen.add_argument("--preset", default="unity_architecture", choices=list(PRESETS.keys()))
-    p_gen.add_argument("--comfy-url", default=DEFAULT_COMFY_URL, help="URL de ComfyUI en la torre.")
+    p_gen.add_argument("--comfy-url", default=DEFAULT_COMFY_URL)
     p_gen.add_argument("--weights", choices=("bf16", "int8_convrot"), default="bf16")
     p_gen.add_argument("--seed", type=int, default=56)
-    p_gen.add_argument("--skip-refine", action="store_true", help="Solo generar y descargar el High-Poly de TRELLIS.2.")
+    p_gen.add_argument("--skip-refine", action="store_true")
     p_gen.add_argument("--runner", choices=("ssh", "local"), default="ssh")
     p_gen.add_argument("--ssh-host", default=DEFAULT_SSH_HOST)
     p_gen.add_argument("--ssh-key", default=DEFAULT_SSH_KEY)
@@ -68,13 +101,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "inspect":
-        stats = inspect_mesh(args.input)
-        print(json.dumps(stats.__dict__, indent=2, ensure_ascii=False))
+        print(json.dumps(inspect_mesh(args.input).__dict__, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "plan":
-        plan = plan_refinement(args.input, args.preset)
-        print(json.dumps(plan, indent=2, ensure_ascii=False))
+        print(json.dumps(plan_refinement(args.input, args.preset), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "qa":
+        rep = json.loads(Path(args.report_json).read_text(encoding="utf-8"))
+        print(json.dumps(evaluate_asset_quality(rep, target_faces=args.target_faces), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "tower-status":
+        rcfg = RemoteTowerConfig(ssh_host=args.ssh_host, ssh_key=args.ssh_key, max_vram_used_mb=args.max_vram_mb)
+        print(json.dumps(check_tower_gpu_status(rcfg), indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "refine":
@@ -83,6 +124,8 @@ def main(argv: list[str] | None = None) -> int:
             ssh_host=args.ssh_host,
             ssh_key=args.ssh_key,
             remote_input_path=args.remote_input,
+            require_free_gpu=not args.force_tower,
+            keep_remote=args.keep_remote,
         )
         report = refine_asset(
             input_path=args.input,
@@ -91,12 +134,34 @@ def main(argv: list[str] | None = None) -> int:
             runner=args.runner,
             target_faces=args.faces,
             texture_size=args.tex_size,
+            downsample_tex_to=args.downsample_tex,
+            delight_strength=args.delight,
             target_height_m=args.height_m,
             blender_path=args.blender,
             remote_config=remote_cfg,
             prefer_gpu=not args.cpu,
         )
         print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "batch":
+        remote_cfg = RemoteTowerConfig(
+            ssh_host=args.ssh_host,
+            ssh_key=args.ssh_key,
+            require_free_gpu=not args.force_tower,
+        )
+        summary = run_batch(
+            input_dir=args.input_dir,
+            output_dir=args.out,
+            preset_name=args.preset,
+            runner=args.runner,
+            target_faces=args.faces,
+            texture_size=args.tex_size,
+            delight_strength=args.delight,
+            remote_config=remote_cfg,
+            use_cache=not args.no_cache,
+        )
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "generate":

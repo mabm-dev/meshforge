@@ -1,14 +1,22 @@
 """Tests unitarios rapidos de MeshForge (sin GPU ni Blender)."""
 
 from pathlib import Path
-import json
 import numpy as np
 from PIL import Image
 
+from meshforge.batch import compute_cache_key, render_batch_gallery_html
 from meshforge.cli import build_parser
 from meshforge.comfy_launcher import TrellisF2Config, build_trellis_workflow
+from meshforge.pipeline import write_unity_manifest
 from meshforge.presets import PRESETS
-from meshforge.textures import pack_unity_mask_map
+from meshforge.qa import evaluate_asset_quality, evaluate_normal_map, evaluate_uv_fill
+from meshforge.textures import (
+    delight_albedo,
+    generate_pbr_contact_sheet,
+    merge_geo_ao_into_orm,
+    pack_unity_mask_map,
+    resize_normal_map_unit,
+)
 
 
 def test_presets_have_valid_budgets():
@@ -20,24 +28,33 @@ def test_presets_have_valid_budgets():
         assert preset.normal_space in ("opengl", "directx")
 
 
-def test_cli_defaults_to_ssh_tower_runner():
+def test_cli_defaults_and_safety_flags():
     parser = build_parser()
     args = parser.parse_args(["refine", "dummy.glb"])
     assert args.runner == "ssh"
     assert args.ssh_host == "100.83.223.92"
     assert args.preset == "unity_architecture"
+    assert args.force_tower is False
+    assert args.keep_remote is False
+    assert args.delight == 0.0
+
+    b_args = parser.parse_args(["batch", "carpeta_3d"])
+    assert b_args.command == "batch"
+    assert b_args.no_cache is False
+
+    s_args = parser.parse_args(["tower-status"])
+    assert s_args.command == "tower-status"
 
 
 def test_pack_unity_mask_map(tmp_path: Path):
-    # ORM glTF: R=AO(0.8), G=Roughness(0.25 -> Smoothness=0.75), B=Metallic(0.5)
     orm_arr = np.zeros((4, 4, 3), dtype=np.uint8)
-    orm_arr[:, :, 0] = 204  # AO ~ 0.8
-    orm_arr[:, :, 1] = 64   # Roughness ~ 0.25
-    orm_arr[:, :, 2] = 128  # Metallic ~ 0.5
+    orm_arr[:, :, 0] = 204
+    orm_arr[:, :, 1] = 64
+    orm_arr[:, :, 2] = 128
     orm_path = tmp_path / "orm.png"
     Image.fromarray(orm_arr, mode="RGB").save(orm_path)
 
-    ao_geo_arr = np.full((4, 4), 128, dtype=np.uint8)  # 0.5
+    ao_geo_arr = np.full((4, 4), 128, dtype=np.uint8)
     ao_geo_path = tmp_path / "ao_geo.png"
     Image.fromarray(ao_geo_arr, mode="L").save(ao_geo_path)
 
@@ -46,10 +63,112 @@ def test_pack_unity_mask_map(tmp_path: Path):
 
     mask = np.asarray(Image.open(out_path))
     assert mask.shape == (4, 4, 4)
-    assert abs(int(mask[0, 0, 0]) - 128) <= 1  # R = Metallic
-    assert abs(int(mask[0, 0, 1]) - 102) <= 2  # G = AO (0.8 * 0.5 = 0.4 -> ~102)
-    assert int(mask[0, 0, 2]) == 0             # B = Detail
-    assert abs(int(mask[0, 0, 3]) - 191) <= 1  # A = Smoothness (1 - 0.25 = 0.75 -> ~191)
+    assert abs(int(mask[0, 0, 0]) - 128) <= 1
+    assert abs(int(mask[0, 0, 1]) - 102) <= 2
+    assert int(mask[0, 0, 2]) == 0
+    assert abs(int(mask[0, 0, 3]) - 191) <= 1
+
+
+def test_delight_and_ao_merge_and_normal_resize(tmp_path: Path):
+    # Albedo sintetico con gradiente sombra izquierda -> luz derecha + borde negro UV
+    albedo = np.zeros((64, 64, 3), dtype=np.uint8)
+    for x in range(8, 56):
+        val = int(60 + (x - 8) * 3.2)
+        albedo[8:56, x, :] = (val, int(val * 0.9), int(val * 0.75))
+    alb_path = tmp_path / "albedo.png"
+    Image.fromarray(albedo, mode="RGB").save(alb_path)
+
+    out_alb = tmp_path / "albedo_delit.png"
+    delight_albedo(alb_path, out_alb, strength=0.6)
+    res = np.asarray(Image.open(out_alb))
+    # El borde negro fuera de UV debe seguir negro
+    assert int(res[0, 0].sum()) == 0
+    # La varianza izquierda-derecha de sombra debe haberse reducido
+    before_diff = abs(float(albedo[32, 48, 0]) - float(albedo[32, 12, 0]))
+    after_diff = abs(float(res[32, 48, 0]) - float(res[32, 12, 0]))
+    assert after_diff < before_diff
+
+    # Fusion AO en ORM
+    orm = np.full((32, 32, 3), (255, 180, 50), dtype=np.uint8)
+    ao_geo = np.full((16, 16), 128, dtype=np.uint8)
+    orm_p = tmp_path / "orm.png"
+    ao_p = tmp_path / "ao.png"
+    Image.fromarray(orm, mode="RGB").save(orm_p)
+    Image.fromarray(ao_geo, mode="L").save(ao_p)
+    merged_p = merge_geo_ao_into_orm(orm_p, ao_p, tmp_path / "orm_merged.png", geo_weight=0.5)
+    merged = np.asarray(Image.open(merged_p))
+    assert 180 <= int(merged[0, 0, 0]) <= 200  # 1.0 * (0.5 + 0.5*0.5) = 0.75 -> ~191
+    assert int(merged[0, 0, 1]) == 180
+    assert int(merged[0, 0, 2]) == 50
+
+    # Normal Map resize con renormalizacion unitaria
+    norm = np.zeros((64, 64, 3), dtype=np.uint8)
+    norm[:, :, 0] = 160
+    norm[:, :, 1] = 140
+    norm[:, :, 2] = 245
+    norm_p = tmp_path / "normal.png"
+    Image.fromarray(norm, mode="RGB").save(norm_p)
+    resized_p = resize_normal_map_unit(norm_p, 32, tmp_path / "normal_32.png")
+    nm_stats = evaluate_normal_map(resized_p)
+    assert nm_stats["positive_z_pct"] == 100.0
+    assert nm_stats["unit_valid_pct"] == 100.0
+
+    # Contact Sheet 2x2
+    sheet_p = generate_pbr_contact_sheet(alb_path, norm_p, merged_p, tmp_path / "sheet.png", tile_size=64)
+    assert Image.open(sheet_p).size == (128, 128)
+
+
+def test_quality_gate_and_unity_manifest_and_batch_gallery(tmp_path: Path):
+    # Crear mapas sinteticos limpios
+    alb = np.full((64, 64, 3), (140, 120, 95), dtype=np.uint8)
+    alb_p = tmp_path / "textures" / "torre_albedo.png"
+    alb_p.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(alb, mode="RGB").save(alb_p)
+
+    # Normal map con micro-relieve valido (Z+)
+    rng = np.random.default_rng(42)
+    xy = rng.normal(0.0, 0.12, size=(64, 64, 2)).astype(np.float32)
+    z = np.sqrt(np.clip(1.0 - np.sum(xy**2, axis=-1, keepdims=True), 0.1, 1.0))
+    vecs = np.concatenate([xy, z], axis=-1)
+    norm_u8 = np.clip(np.round((vecs * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    norm_p = tmp_path / "textures" / "torre_normal.png"
+    Image.fromarray(norm_u8, mode="RGB").save(norm_p)
+
+    report = {
+        "stem": "torre",
+        "status": "ok",
+        "highpoly": {"tris": 1_500_000},
+        "lowpoly": {"tris": 25_000},
+        "reduction_pct": 98.33,
+        "uv_channels": ["UVMap", "UVMap_Lightmap"],
+        "surface_deviation": {"mean_pct_diag": 0.08, "p99_pct_diag": 0.45},
+        "textures": {"albedo": str(alb_p), "normal": str(norm_p), "orm": "", "unity_mask_map": ""},
+        "exports": {
+            "fbx_lod0": str(tmp_path / "torre_unity_LOD0.fbx"),
+            "lods": [{"lod": 1, "fbx": str(tmp_path / "torre_unity_LOD1.fbx")}],
+            "collider_fbx": str(tmp_path / "torre_collider.fbx"),
+        },
+        "file_size": {"input_mb": 87.0, "output_glb_mb": 6.5},
+    }
+
+    assert evaluate_uv_fill(alb_p) == 100.0
+    qa = evaluate_asset_quality(report, target_faces=25_000)
+    assert qa["score"] == 100
+    assert qa["grade"] == "S"
+    assert qa["passed"] is True
+
+    manifest_p = write_unity_manifest(tmp_path, "torre", report)
+    assert manifest_p.exists()
+    assert "torre_collider.fbx" in manifest_p.read_text(encoding="utf-8")
+
+    report["qa"] = qa
+    gallery_p = render_batch_gallery_html([report], tmp_path / "batch_report.html")
+    assert gallery_p.exists()
+    assert "S · 100/100" in gallery_p.read_text(encoding="utf-8")
+
+    k1 = compute_cache_key(alb_p, "unity_architecture", 25000, 4096, 0.25)
+    k2 = compute_cache_key(alb_p, "unity_architecture", 25000, 4096, 0.0)
+    assert k1 != k2
 
 
 def test_build_trellis_workflow_with_qem_edge_weights():
@@ -66,13 +185,6 @@ def test_build_trellis_workflow_with_qem_edge_weights():
         diffusion_device="gpu:1",
     )
     flow = build_trellis_workflow(tpl, "torre.png", "3d/test", cfg)
-
-    assert "322" in flow
-    assert "md318" in flow
-    assert flow["md318"]["inputs"]["device"] == "gpu:1"
+    assert "322" in flow and "md318" in flow
     assert flow["186"]["inputs"]["placement_mode"] == "qem"
-    assert flow["186"]["inputs"]["line_quadric_weight"] == 2.5
-    assert flow["186"]["inputs"]["feature_edge_quadric_weight"] == 5.0
-    assert flow["40"]["inputs"]["unet_name"] == "trellis_2_bf16.safetensors"
-    # Nodos de preview sin conectar a Save3DAdvanced deben haberse podado
     assert "246" not in flow

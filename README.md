@@ -1,109 +1,74 @@
 # MeshForge
 
-**Pipeline comercial de optimización 3D Game-Ready sobre salidas de TRELLIS.2 (y lanzador integrado para ComfyUI).**
+**Optimizador universal de activos 3D High-Poly → Game-Ready para Unity, Unreal Engine y Godot.**
 
-Convierte mallas *high-poly* generadas por IA (como la **Receta F2 de TRELLIS.2** de ~1,5M caras y 80–120 MB) en **assets listos para producción en Unity, Unreal Engine y Godot**: topología limpia, UVs sin solapamientos, mapas PBR horneados (*Normal*, *AO*, *Albedo*, *Roughness/Metallic* + *Unity Mask Map*), pivote al suelo, LODs y comparador visual 3D.
+Convierte cualquier malla 3D pesada generada por IA o escaneo (**TRELLIS.2, Meshy, Tripo3D, Rodin, Polycam, ZBrush/Blender sculpts** en `.glb`, `.gltf`, `.fbx` u `.obj`) en un **paquete listo para motor de videojuego**: topología limpia, doble canal UV (`UVMap` + `UV2 Lightmap`), colisionador ligero (`UCX_`), mapas PBR 4K/2K horneados, *delighting* opcional, *Unity Mask Map*, script de auto-importación a Prefab en 1 clic (`MeshForgeAutoImporter.cs`) y **Quality Gate automático (0–100)**.
 
----
-
-## Por qué existe MeshForge
-
-TRELLIS.2 (licencia MIT) genera geometría y texturas PBR excelentes a `1536` con `RemeshMesh 1024 udf + qef`, pero su salida en bruto no entra en un videojuego:
-- **1,5M de caras y ~100 MB por prop** (inviable en tiempo real / VR).
-- **El decimado directo a 8k caras con `midpoint` destruye la malla** (esquirlas, huecos y textura revuelta — comprobado en prueba U1).
-- Falta normalización de escala, pivote en la base, empaquetado PBR para Unity URP/HDRP y validación de calidad.
-
-**MeshForge** resuelve ese cuello de botella en dos modos:
-1. **Post-proceso directo (`meshforge refine modelo.glb`)**: toma cualquier `.glb` *high-poly* de TRELLIS.2 y genera el paquete *Game-Ready*.
-2. **Lanzador + Mejora (`meshforge generate imagen.png`)**: envía la imagen a ComfyUI con la Receta F2 (TRELLIS.2 `bf16`/`int8`, reparto multi-GPU), descarga el GLB y ejecuta el pipeline de refinado automáticamente.
+> **Sin dependencia obligatoria de ComfyUI ni servidores en la nube:** funciona 100% sobre cualquier archivo 3D de entrada (`meshforge refine` / `meshforge batch`), con ejecución local o remota por SSH en tu torre GPU.
 
 ---
 
-## Arquitectura del Pipeline
+## Qué entrega por cada asset
 
 ```text
-[Imagen] ──(opcional: ComfyUI TRELLIS.2 Receta F2)──▶ [High-Poly GLB (~1.5M tris)]
-                                                              │
-   1. Diagnóstico y limpieza (trimesh)                        ▼
-      · Escala real en metros + pivote automático en la base (Y=0)
-      · Eliminación de componentes sueltos / caras degeneradas
-                                                              │
-   2. Retopología / Decimado inteligente por perfil           ▼
-      · Hard-surface / Arquitectura: QEM multi-etapa con pesos de arista
-        (1.5M → 150k → 30k → target) preservando crestas y planos
-      · Orgánico / Personajes: AutoRemesher (MIT) / QuadriFlow (quads limpios)
-                                                              │
-   3. UV Unwrapping limpio (xatlas · MIT)                     ▼
-      · Sin solapamientos, padding seguro contra bleeding en mipmaps
-                                                              │
-   4. Baking PBR High-Poly → Low-Poly (Blender Headless Cycles)▼
-      · Base Color (Albedo), Tangent Normal (OpenGL/DirectX), AO, Roughness, Metallic
-      · Empaquetado automático Unity URP/HDRP Mask Map (R=Met, G=AO, A=Smoothness)
-                                                              │
-   5. Exportación + LODs + Visor Comparativo                  ▼
-      · FBX (-Z adelante / +Y arriba para Unity) + GLB optimizado
-      · Reporte JSON de métricas + Visor Three.js (High-Poly vs Low-Poly)
+output/<nombre>/
+├── <nombre>_game_ready.glb          # GLB ligero (WebP 92%) con AO geometrico fusionado
+├── <nombre>_unity_LOD0.fbx          # FBX Unity (-Z adelante / +Y arriba, pivote en suelo Y=0, UV1+UV2)
+├── <nombre>_unity_LOD1.fbx          # Nivel de detalle medio compartiendo mismas UVs/texturas
+├── <nombre>_unity_LOD2.fbx          # Nivel de detalle lejano
+├── <nombre>_collider.fbx            # Colisionador convexo ligero (~150-320 tris, convencion UCX_)
+├── <nombre>_preview_compare.png     # Render estudio High-Poly (izq) vs Game-Ready (der)
+├── <nombre>_report.json             # Metricas, desviacion de silueta BVH y nota QA (0-100)
+├── meshforge_manifest.json          # Manifiesto para importar el Prefab en 1 clic en Unity
+└── textures/
+    ├── <nombre>_albedo.png          # Base Color (con delighting opcional)
+    ├── <nombre>_normal.png          # Tangent Normal (OpenGL Unity/Godot o DirectX Unreal)
+    ├── <nombre>_orm.png             # R=AO (fusionado con AO geometrico), G=Roughness, B=Metallic
+    ├── <nombre>_ao_geo.png          # Ambient Occlusion geometrico horneado del High-Poly
+    ├── <nombre>_unity_mask_map.png  # Unity URP/HDRP Mask Map (R=Met, G=AO, B=0, A=Smoothness)
+    └── <nombre>_pbr_sheet.png       # Hoja de contacto 2x2 para inspeccion visual PBR
+```
+
+---
+
+## Importación en 1 clic dentro de Unity
+
+1. Copia [unity/Editor/MeshForgeAutoImporter.cs](unity/Editor/MeshForgeAutoImporter.cs) a `Assets/Editor/` en tu proyecto Unity (solo una vez).
+2. Arrastra cualquier carpeta de salida de MeshForge dentro de `Assets/`.
+3. Selecciona esa carpeta y pulsa **`Tools → MeshForge → Build Prefab From Selected Folder`**:
+   - Configura automáticamente `normal.png` como *Normal Map* y `unity_mask_map.png` como lineal.
+   - Crea el Material **URP Lit / HDRP Lit / Standard** con todas las texturas conectadas.
+   - Crea el **Prefab** con `LODGroup` (`LOD0`/`LOD1`/`LOD2`) y `MeshCollider` ligero ya asignados.
+
+---
+
+## Comandos principales
+
+```powershell
+# Comprobar si la torre GPU esta libre antes de lanzar
+python -m meshforge.cli tower-status
+
+# Optimizar un GLB/FBX/OBJ en la torre (por defecto aborta si la GPU esta ocupada y limpia temporales)
+python -m meshforge.cli refine ruta\modelo.glb --preset unity_architecture --delight 0.25
+
+# Procesar una carpeta entera con cache SHA256 y galeria HTML comparativa
+python -m meshforge.cli batch ruta\carpeta_3d --out output\lote --preset unity_architecture
+
+# Ejecutar en local (en la propia torre o PC del usuario, sin SSH)
+python -m meshforge.cli refine ruta\modelo.glb --runner local --preset unity_architecture
+
+# Auditar la nota QA (0-100) de un resultado existente
+python -m meshforge.cli qa output\torre\modelo_report.json
+
+# Abrir el visor comparativo High-Poly (A) vs Game-Ready (B)
+python -m http.server 8765 -d viewer
 ```
 
 ---
 
 ## Licencias Comerciales (UE / España)
 
-Todas las piezas del núcleo se eligen para permitir **uso comercial en juegos y venta como producto/SaaS desde la UE**:
-- **TRELLIS.2 / Pixal3D:** MIT (vía nodos nativos de ComfyUI, sin `nvdiffrast`/`nvdiffrec` no comerciales).
-- **xatlas:** MIT.
-- **trimesh / Pillow / NumPy / httpx:** MIT / BSD.
-- **AutoRemesher:** MIT.
-- **Blender (ejecución externa por CLI `--background`):** proceso independiente (no enlazado como librería).
-- Descartados por licencia en la UE: Hunyuan3D 2.x, UltraShape, UltraTex (FLUX.2 Klein).
-
----
-
-## Estructura del Repositorio
-
-```text
-meshforge/
-├── docs/
-│   └── INVESTIGACION_Y_ARQUITECTURA.md   # Estudio técnico, benchmarks y hoja de ruta
-├── src/
-│   └── meshforge/
-│       ├── __init__.py
-│       ├── blender_worker.py             # Worker Blender headless (QEM multi-etapa + Planar + Cycles GPU PBR bake)
-│       ├── cli.py                        # Interfaz CLI (refine / generate / inspect / presets)
-│       ├── comfy_launcher.py             # Cliente ComfyUI para lanzar TRELLIS.2 (Receta F2)
-│       ├── pipeline.py                   # Orquestador High-Poly -> Game-Ready
-│       ├── presets.py                    # Presets: unity_architecture, unity_prop, unity_hero, mobile_vr, unreal_prop
-│       ├── remote_runner.py              # Ejecucion remota en la torre por SSH/SCP (runner por defecto)
-│       └── textures.py                   # Empaquetado Unity URP/HDRP Mask Map (R=Met, G=AO, A=Smoothness)
-├── tests/
-│   └── test_meshforge.py                 # Tests unitarios rapidos (sin GPU ni Blender)
-├── viewer/
-│   └── index.html                        # Visor comparativo High-Poly vs Low-Poly (Three.js)
-├── workflows/
-│   └── trellis2_una_imagen_api.json      # Plantilla ComfyUI nativa TRELLIS.2 / Pixal3D (MIT)
-├── pyproject.toml
-└── README.md
-```
-
----
-
-## Uso (ejecución en la torre por defecto)
-
-Por defecto `meshforge refine` ejecuta Blender **en remoto en la torre (`bigpc-torre`) por SSH** para no cargar el portátil:
-
-```powershell
-# 1) Refinar un GLB de TRELLIS.2 enviandolo a la torre (cuando este libre)
-python -m meshforge.cli refine ruta\modelo_F2.glb --preset unity_architecture --ssh-host bigpc-torre
-
-# 2) Si el GLB ya esta en la torre (ej. ComfyUI\output\3d\), evitar subirlo por SCP:
-python -m meshforge.cli refine torre_cuadrada.glb --remote-input "D:\IA\ComfyUI_045\ComfyUI\output\3d\v042_m_torre_cuadrada_F2_bf16.glb"
-
-# 3) Lanzar TRELLIS.2 (Receta F2) en ComfyUI de la torre + refine automatico:
-python -m meshforge.cli generate imagen.png --preset unity_architecture
-
-# 4) Ejecutar en la propia torre o servidor GPU en la nube (RunPod/Modal):
-python -m meshforge.cli refine modelo_F2.glb --runner local --preset unity_architecture
-
-# Abrir el visor comparativo High-Poly (A) vs Game-Ready (B)
-python -m http.server 8765 -d viewer
-```
+Núcleo 100% apto para uso comercial y venta como software/plugin:
+* **MeshForge Core (`trimesh`, `Pillow`, `NumPy`, `xatlas` opcional):** MIT / BSD.
+* **Blender headless (`--background`):** invocado como proceso CLI independiente (sin enlazar GPL).
+* **Conector opcional TRELLIS.2 (`comfy_launcher.py`):** MIT vía nodos nativos de ComfyUI.

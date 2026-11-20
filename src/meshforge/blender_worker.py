@@ -1,7 +1,13 @@
-"""Worker headless de Blender 4.2+/5.x para MeshForge.
+"""Worker headless de Blender 4.2+/5.x para MeshForge (Opcion A: Optimizador Universal Game-Ready).
 
-Pensado para ejecutarse en la torre (RTX 5080/5070 Ti) o en un worker GPU en la nube:
-    blender --background --factory-startup --python blender_worker.py -- --config config.json
+Soporta cualquier malla 3D High-Poly (TRELLIS.2, Meshy, Tripo3D, Rodin, Polycam, escaneos, sculpts)
+en formato .glb / .gltf / .fbx / .obj y produce:
+  - Low-Poly optimizado (QEM multi-etapa / QuadriFlow) + LOD1/LOD2
+  - Doble canal UV: UVMap (PBR alta densidad, xatlas si disponible) + UVMap_Lightmap (UV2 para Baked GI)
+  - Colisionador ligero automatico (<stem>_collider.fbx, convencion UCX_)
+  - Baking PBR universal en Cycles GPU (Albedo, ORM unificado, Tangent Normal, Geometric AO)
+  - Fusion de AO geometrico en el ORM antes de exportar GLB (WebP) + FBX Unity (-Z/+Y)
+  - Metrica matematica de desviacion de silueta (BVH High-Poly <-> Low-Poly)
 """
 
 from __future__ import annotations
@@ -15,6 +21,7 @@ from pathlib import Path
 
 import bpy
 import bmesh
+import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
@@ -141,7 +148,12 @@ def normalize_transform(obj: bpy.types.Object, target_height_m: float | None = N
 
     dims = tuple(round(float(d), 4) for d in obj.dimensions)
     diag = float(Vector(obj.dimensions).length)
-    return {"dimensions_m": list(dims), "diagonal_m": round(diag, 4), "scale_applied": round(scale_factor, 4)}
+    return {
+        "dimensions_m": list(dims),
+        "diagonal_m": round(diag, 4),
+        "scale_applied": round(scale_factor, 4),
+        "pivot_ground_z": 0.0,
+    }
 
 
 def mesh_poly_tri_counts(obj: bpy.types.Object) -> tuple[int, int, int]:
@@ -178,7 +190,7 @@ def clean_mesh_geometry(obj: bpy.types.Object, merge_dist: float = 0.0001) -> No
     obj.data.update()
 
 
-def _fibonacci_sphere_dirs(n: int = 48) -> list[Vector]:
+def _fibonacci_sphere_dirs(n: int = 32) -> list[Vector]:
     dirs = []
     golden = math.pi * (3.0 - math.sqrt(5.0))
     for i in range(n):
@@ -192,8 +204,7 @@ def _fibonacci_sphere_dirs(n: int = 48) -> list[Vector]:
 def prune_debris_and_enclosed_shells(obj: bpy.types.Object, diag: float, min_ratio: float = 0.004) -> int:
     """Elimina SOLO islas desconectadas minusculas o cascaras completas 100% encerradas.
 
-    Nunca borra caras sueltas de la cascara principal exterior, por lo que JAMAS
-    abre agujeros en muros, aspilleras ni ventanas.
+    Nunca borra caras sueltas de la cascara principal exterior (cero agujeros).
     """
     bm = bmesh.new()
     bm.from_mesh(obj.data)
@@ -228,7 +239,6 @@ def prune_debris_and_enclosed_shells(obj: bpy.types.Object, diag: float, min_rat
     threshold = max(16, int(total_faces * min_ratio))
     largest = max(components, key=len)
 
-    # BVH global para detectar cascaras completas 100% encerradas dentro de la principal
     bvh = BVHTree.FromBMesh(bm)
     sphere_dirs = _fibonacci_sphere_dirs(32)
     eps = max(1e-4, diag * 0.0015)
@@ -241,14 +251,12 @@ def prune_debris_and_enclosed_shells(obj: bpy.types.Object, diag: float, min_rat
             to_delete.extend(comp)
             continue
 
-        # Muestrear hasta 40 caras de esta cascara secundaria: si NINGUNA ve el exterior, es cascara interna sellada
         step = max(1, len(comp) // 40)
         sample_faces = comp[::step][:40]
         visible_hits = 0
         for f in sample_faces:
             c = f.calc_center_median()
             for d in sphere_dirs:
-                # Rayo desde fuera (c + d*diag*2) hacia c: si choca con esta cara/cerca de c, es visible desde fuera
                 origin = c + d * (diag * 2.0)
                 hit_loc, _, _, _ = bvh.ray_cast(origin, -d)
                 if hit_loc is not None and (hit_loc - c).length < eps * 6.0:
@@ -281,7 +289,6 @@ def apply_modifier(obj: bpy.types.Object, mod: bpy.types.Modifier) -> None:
 
 
 def run_qem_stages(low_obj: bpy.types.Object, end_target: int, stage_log: list[dict], prefix: str) -> None:
-    """Reduce en etapas progresivas (~3.5x por paso) para preservar siluetas y almenas."""
     _, _, cur_tris = mesh_poly_tri_counts(low_obj)
     if cur_tris <= end_target:
         return
@@ -309,20 +316,6 @@ def run_qem_stages(low_obj: bpy.types.Object, end_target: int, stage_log: list[d
         stage_log.append({"stage": f"{prefix}_{idx}", "target": stage_target, "verts": v, "polys": p, "tris": t})
 
 
-def configure_shading(obj: bpy.types.Object, sharp_angle_deg: float) -> None:
-    bpy.ops.object.select_all(action="DESELECT")
-    obj.select_set(True)
-    bpy.context.view_layer.objects.active = obj
-
-    if sharp_angle_deg > 0:
-        try:
-            bpy.ops.object.shade_smooth_by_angle(angle=math.radians(sharp_angle_deg), keep_sharp_edges=True)
-            return
-        except Exception:
-            pass
-    bpy.ops.object.shade_smooth()
-
-
 def build_lowpoly(
     high_obj: bpy.types.Object,
     target_faces: int,
@@ -340,12 +333,10 @@ def build_lowpoly(
     stage_log.append({"stage": "pre_clean", "verts": v, "polys": p, "tris": t})
     log(f"Tras pre-clean: {t:,} tris")
 
-    # 1) Bajada intermedia rapida QEM antes de limpiar cascaras internas completas
     mid_target = min(150_000, max(target_faces * 5, 80_000))
     if t > mid_target:
         run_qem_stages(low_obj, mid_target, stage_log, "qem_pre")
 
-    # 2) Purgar SOLO esquirlas flotantes y cascaras desconectadas 100% encerradas (cero agujeros)
     removed = prune_debris_and_enclosed_shells(low_obj, diag, min_ratio=0.004)
     if removed:
         v, p, t = mesh_poly_tri_counts(low_obj)
@@ -395,8 +386,10 @@ def build_lowpoly(
         run_qem_stages(low_obj, target_faces, stage_log, "qem_final")
 
     clean_mesh_geometry(low_obj, merge_dist=0.00004)
-    # Sombreado suave puro para que el normal map tangent-space absorba toda la curvatura sin costuras duras
-    configure_shading(low_obj, sharp_angle_deg=0.0)
+    bpy.ops.object.select_all(action="DESELECT")
+    low_obj.select_set(True)
+    bpy.context.view_layer.objects.active = low_obj
+    bpy.ops.object.shade_smooth()
 
     v, p, t = mesh_poly_tri_counts(low_obj)
     stage_log.append({"stage": "final_lowpoly", "verts": v, "polys": p, "tris": t})
@@ -404,56 +397,239 @@ def build_lowpoly(
     return low_obj, stage_log
 
 
-def unwrap_lowpoly(low_obj: bpy.types.Object, uv_margin: float = 0.0025) -> str:
-    """Despliega UVs limpios priorizando islas grandes contiguas (alta densidad de texels)."""
-    log("Desplegando UVs de alta densidad...")
+def measure_surface_deviation(high_obj: bpy.types.Object, low_obj: bpy.types.Object, diag: float) -> dict:
+    """Mide desviacion real de silueta Low-Poly <-> High-Poly con BVHTree (en mm y % de diagonal)."""
+    log("Midiendo fidelidad geometrica (desviacion BVH High-Poly <-> Low-Poly)...")
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    bvh_high = BVHTree.FromObject(high_obj, depsgraph)
+
+    mesh = low_obj.data
+    n_verts = len(mesh.vertices)
+    if n_verts == 0:
+        return {"samples": 0, "mean_mm": 0.0, "p95_mm": 0.0, "p99_mm": 0.0, "mean_pct_diag": 0.0, "p99_pct_diag": 0.0}
+
+    step = max(1, n_verts // 4000)
+    dists = []
+    mat_w = low_obj.matrix_world
+    for v in mesh.vertices[::step]:
+        world_p = mat_w @ v.co
+        _, _, _, d = bvh_high.find_nearest(world_p)
+        if d is not None:
+            dists.append(float(d))
+
+    if not dists:
+        return {"samples": 0, "mean_mm": 0.0, "p95_mm": 0.0, "p99_mm": 0.0, "mean_pct_diag": 0.0, "p99_pct_diag": 0.0}
+
+    arr = np.asarray(dists, dtype=np.float64)
+    mean_m = float(np.mean(arr))
+    p95_m = float(np.percentile(arr, 95))
+    p99_m = float(np.percentile(arr, 99))
+    safe_diag = max(diag, 1e-4)
+    return {
+        "samples": int(len(arr)),
+        "mean_mm": round(mean_m * 1000.0, 3),
+        "p95_mm": round(p95_m * 1000.0, 3),
+        "p99_mm": round(p99_m * 1000.0, 3),
+        "mean_pct_diag": round(100.0 * mean_m / safe_diag, 4),
+        "p99_pct_diag": round(100.0 * p99_m / safe_diag, 4),
+    }
+
+
+def _try_xatlas_unwrap(low_obj: bpy.types.Object) -> bool:
+    """Usa xatlas (MIT) si esta instalado en el Python de Blender para islas ultra-limpias."""
+    try:
+        import xatlas  # type: ignore
+    except ImportError:
+        return False
+
+    log("Desplegando UVMap con xatlas (MIT)...")
+    mesh = low_obj.data
+    mesh.calc_loop_triangles()
+    verts = np.array([v.co[:] for v in mesh.vertices], dtype=np.float32)
+    tris = np.array([[lt.vertices[0], lt.vertices[1], lt.vertices[2]] for lt in mesh.loop_triangles], dtype=np.uint32)
+    if len(tris) == 0:
+        return False
+
+    vmapping, indices, uvs = xatlas.parametrize(verts, tris)
+    new_verts = verts[vmapping]
+
+    new_mesh = bpy.data.meshes.new(low_obj.data.name + "_xatlas")
+    new_mesh.from_pydata(new_verts.tolist(), [], indices.tolist())
+    uv_layer = new_mesh.uv_layers.new(name="UVMap")
+    uv_data = uv_layer.data
+    for poly in new_mesh.polygons:
+        for loop_idx in poly.loop_indices:
+            v_idx = new_mesh.loops[loop_idx].vertex_index
+            uv_data[loop_idx].uv = (float(uvs[v_idx, 0]), float(uvs[v_idx, 1]))
+    new_mesh.update()
+
+    old_mesh = low_obj.data
+    low_obj.data = new_mesh
+    bpy.data.meshes.remove(old_mesh, do_unlink=True)
+    bpy.ops.object.select_all(action="DESELECT")
+    low_obj.select_set(True)
+    bpy.context.view_layer.objects.active = low_obj
+    bpy.ops.object.shade_smooth()
+    return True
+
+
+def unwrap_lowpoly_dual_uv(low_obj: bpy.types.Object, uv_margin: float = 0.0025, create_lightmap_uv2: bool = True) -> tuple[str, list[str]]:
+    """Genera UVMap (PBR alta densidad) + UVMap_Lightmap (UV2 sin solapamientos para Unity GI)."""
     bpy.ops.object.select_all(action="DESELECT")
     low_obj.select_set(True)
     bpy.context.view_layer.objects.active = low_obj
 
     while low_obj.data.uv_layers:
         low_obj.data.uv_layers.remove(low_obj.data.uv_layers[0])
-    low_obj.data.uv_layers.new(name="UVMap")
 
-    bpy.ops.object.mode_set(mode="EDIT")
-    bpy.ops.mesh.select_all(action="SELECT")
-    bpy.ops.uv.smart_project(
-        angle_limit=math.radians(66.0),
-        island_margin=uv_margin,
-        area_weight=0.75,
-        correct_aspect=True,
-        scale_to_bounds=True,
-    )
-    try:
-        bpy.ops.uv.pack_islands(margin=uv_margin, rotate=True)
-    except Exception:
-        pass
-    bpy.ops.object.mode_set(mode="OBJECT")
-    return "blender_smart_uv_hq_packed"
+    if _try_xatlas_unwrap(low_obj):
+        engine = "xatlas_mit"
+    else:
+        log("Desplegando UVMap de alta densidad (Blender Smart UV)...")
+        low_obj.data.uv_layers.new(name="UVMap")
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.smart_project(
+            angle_limit=math.radians(66.0),
+            island_margin=uv_margin,
+            area_weight=0.75,
+            correct_aspect=True,
+            scale_to_bounds=True,
+        )
+        try:
+            bpy.ops.uv.pack_islands(margin=uv_margin, rotate=True)
+        except Exception:
+            pass
+        bpy.ops.object.mode_set(mode="OBJECT")
+        engine = "blender_smart_uv_hq_packed"
+
+    if create_lightmap_uv2:
+        log("Generando canal UV2 (UVMap_Lightmap) con padding seguro para Unity Baked GI...")
+        uv2 = low_obj.data.uv_layers.new(name="UVMap_Lightmap")
+        low_obj.data.uv_layers.active = uv2
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.smart_project(
+            angle_limit=math.radians(66.0),
+            island_margin=0.02,
+            area_weight=0.5,
+            correct_aspect=True,
+            scale_to_bounds=True,
+        )
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    # Dejar UVMap (canal 0) como activo y renderizable para el bake PBR
+    low_obj.data.uv_layers.active_index = 0
+    low_obj.data.uv_layers[0].active_render = True
+    return engine, [layer.name for layer in low_obj.data.uv_layers]
 
 
-def find_source_channel_socket(mat: bpy.types.Material, channel: str):
-    nt = mat.node_tree
-    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
-    if not bsdf:
-        return None
-
-    if channel == "base_color":
-        inp = bsdf.inputs.get("Base Color")
-        return inp.links[0].from_socket if inp and inp.is_linked else None
-
-    if channel == "orm":
-        for sock_name in ("Roughness", "Metallic"):
-            inp = bsdf.inputs.get(sock_name)
-            if inp and inp.is_linked:
-                src_node = inp.links[0].from_node
-                if src_node.type in ("SEPARATE_COLOR", "SEPRGB"):
-                    col_in = src_node.inputs[0]
-                    if col_in.is_linked:
-                        return col_in.links[0].from_socket
-        return None
-
+def _find_occlusion_socket(nt: bpy.types.NodeTree):
+    for node in nt.nodes:
+        if node.type == "GROUP" and "Occlusion" in node.inputs:
+            inp = node.inputs["Occlusion"]
+            if inp.is_linked:
+                return inp.links[0].from_socket
     return None
+
+
+def override_highpoly_universal(high_obj: bpy.types.Object, channel: str) -> list[tuple]:
+    """Extractor PBR universal: funciona con TRELLIS.2, Meshy, Tripo3D, Rodin, scans, FBX/OBJ y vertex colors."""
+    saved = []
+    # Si el objeto no tiene ningun material (ej. OBJ/PLY con vertex colors), crear uno temporal
+    if not high_obj.data.materials:
+        mat = bpy.data.materials.new("MeshForge_TempSource")
+        ensure_material_nodes(mat)
+        high_obj.data.materials.append(mat)
+
+    has_color_attr = bool(getattr(high_obj.data, "color_attributes", None) and len(high_obj.data.color_attributes) > 0)
+
+    for mat in high_obj.data.materials:
+        if not mat:
+            continue
+        ensure_material_nodes(mat)
+        nt = mat.node_tree
+        out = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+        if not out:
+            out = nt.nodes.new("ShaderNodeOutputMaterial")
+        bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+
+        surf_in = out.inputs["Surface"]
+        prev_socket = surf_in.links[0].from_socket if surf_in.is_linked else None
+
+        created_nodes = []
+        emit = nt.nodes.new("ShaderNodeEmission")
+        emit.inputs["Strength"].default_value = 1.0
+        created_nodes.append(emit)
+
+        if channel == "base_color":
+            bc_in = bsdf.inputs.get("Base Color") if bsdf else None
+            if bc_in and bc_in.is_linked:
+                nt.links.new(bc_in.links[0].from_socket, emit.inputs["Color"])
+            elif has_color_attr:
+                vcol = nt.nodes.new("ShaderNodeVertexColor")
+                created_nodes.append(vcol)
+                nt.links.new(vcol.outputs["Color"], emit.inputs["Color"])
+            elif bc_in:
+                emit.inputs["Color"].default_value = tuple(bc_in.default_value)
+            else:
+                emit.inputs["Color"].default_value = (0.8, 0.8, 0.8, 1.0)
+        elif channel == "orm":
+            # Caso 1: glTF ORM empaquetado (TRELLIS.2, Meshy GLB, Tripo GLB)
+            orm_direct = None
+            if bsdf:
+                for sname in ("Roughness", "Metallic"):
+                    inp = bsdf.inputs.get(sname)
+                    if inp and inp.is_linked and inp.links[0].from_node.type in ("SEPARATE_COLOR", "SEPRGB"):
+                        sep_in = inp.links[0].from_node.inputs[0]
+                        if sep_in.is_linked:
+                            orm_direct = sep_in.links[0].from_socket
+                            break
+
+            if orm_direct is not None:
+                nt.links.new(orm_direct, emit.inputs["Color"])
+            else:
+                # Caso 2: Texturas separadas o valores escalares (FBX, OBJ, Rodin, Blender sculpts)
+                comb = nt.nodes.new("ShaderNodeCombineColor")
+                created_nodes.append(comb)
+
+                occ_sock = _find_occlusion_socket(nt)
+                if occ_sock is not None:
+                    nt.links.new(occ_sock, comb.inputs["Red"])
+                else:
+                    comb.inputs["Red"].default_value = 1.0
+
+                rough_in = bsdf.inputs.get("Roughness") if bsdf else None
+                if rough_in and rough_in.is_linked:
+                    nt.links.new(rough_in.links[0].from_socket, comb.inputs["Green"])
+                else:
+                    comb.inputs["Green"].default_value = float(rough_in.default_value) if rough_in else 0.7
+
+                metal_in = bsdf.inputs.get("Metallic") if bsdf else None
+                if metal_in and metal_in.is_linked:
+                    nt.links.new(metal_in.links[0].from_socket, comb.inputs["Blue"])
+                else:
+                    comb.inputs["Blue"].default_value = float(metal_in.default_value) if metal_in else 0.0
+
+                nt.links.new(comb.outputs["Color"], emit.inputs["Color"])
+
+        for link in list(surf_in.links):
+            nt.links.remove(link)
+        nt.links.new(emit.outputs["Emission"], surf_in)
+        saved.append((nt, out, created_nodes, prev_socket))
+
+    return saved
+
+
+def restore_highpoly_materials(saved: list[tuple]) -> None:
+    for nt, out, created_nodes, prev_socket in saved:
+        surf_in = out.inputs["Surface"]
+        for link in list(surf_in.links):
+            nt.links.remove(link)
+        if prev_socket is not None:
+            nt.links.new(prev_socket, surf_in)
+        for node in created_nodes:
+            nt.nodes.remove(node)
 
 
 def make_image(name: str, size: int, colorspace: str) -> bpy.types.Image:
@@ -514,47 +690,36 @@ def bake_pass(
     high_obj.select_set(True)
     low_obj.select_set(True)
     bpy.context.view_layer.objects.active = low_obj
-
     bpy.ops.object.bake(type=bake_type)
 
 
-def override_highpoly_with_emission(high_obj: bpy.types.Object, channel: str) -> list[tuple]:
-    saved = []
-    for mat in high_obj.data.materials:
-        if not mat or not mat.node_tree:
-            continue
-        nt = mat.node_tree
-        out = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
-        if not out:
-            continue
-        surf_in = out.inputs["Surface"]
-        prev_socket = surf_in.links[0].from_socket if surf_in.is_linked else None
-        src_socket = find_source_channel_socket(mat, channel)
+def blend_ao_into_orm_image(orm_img: bpy.types.Image, ao_img: bpy.types.Image, geo_weight: float = 0.55) -> None:
+    """Fusiona el AO geometrico en el canal R de `orm_img` antes de guardar/exportar GLB."""
+    ow, oh = orm_img.size
+    aw, ah = ao_img.size
+    orm_px = np.array(orm_img.pixels[:], dtype=np.float32).reshape((oh, ow, 4))
+    ao_px = np.array(ao_img.pixels[:], dtype=np.float32).reshape((ah, aw, 4))[:, :, 0]
 
-        emit = nt.nodes.new("ShaderNodeEmission")
-        emit.inputs["Strength"].default_value = 1.0
-        if src_socket is not None:
-            nt.links.new(src_socket, emit.inputs["Color"])
-        elif channel == "orm":
-            emit.inputs["Color"].default_value = (1.0, 0.7, 0.0, 1.0)
-        else:
-            emit.inputs["Color"].default_value = (0.8, 0.8, 0.8, 1.0)
+    if (aw, ah) != (ow, oh):
+        # Reescalado bilineal rapido en numpy puro (sin depender de Pillow dentro de Blender)
+        y_idx = np.linspace(0, ah - 1, oh)
+        x_idx = np.linspace(0, aw - 1, ow)
+        y0 = np.floor(y_idx).astype(np.int32)
+        x0 = np.floor(x_idx).astype(np.int32)
+        y1 = np.minimum(y0 + 1, ah - 1)
+        x1 = np.minimum(x0 + 1, aw - 1)
+        wy = (y_idx - y0)[:, None]
+        wx = (x_idx - x0)[None, :]
+        top = ao_px[y0[:, None], x0[None, :]] * (1.0 - wx) + ao_px[y0[:, None], x1[None, :]] * wx
+        bot = ao_px[y1[:, None], x0[None, :]] * (1.0 - wx) + ao_px[y1[:, None], x1[None, :]] * wx
+        ao_resized = top * (1.0 - wy) + bot * wy
+    else:
+        ao_resized = ao_px
 
-        for link in list(surf_in.links):
-            nt.links.remove(link)
-        nt.links.new(emit.outputs["Emission"], surf_in)
-        saved.append((nt, out, emit, prev_socket))
-    return saved
-
-
-def restore_highpoly_materials(saved: list[tuple]) -> None:
-    for nt, out, emit, prev_socket in saved:
-        surf_in = out.inputs["Surface"]
-        for link in list(surf_in.links):
-            nt.links.remove(link)
-        if prev_socket is not None:
-            nt.links.new(prev_socket, surf_in)
-        nt.nodes.remove(emit)
+    ao_factor = (1.0 - geo_weight) + geo_weight * ao_resized
+    orm_px[:, :, 0] = np.clip(orm_px[:, :, 0] * ao_factor, 0.0, 1.0)
+    orm_img.pixels.foreach_set(orm_px.ravel())
+    orm_img.update()
 
 
 def save_image_png(img: bpy.types.Image, path: Path) -> None:
@@ -612,12 +777,53 @@ def build_final_pbr_material(
     low_obj.data.materials.append(mat)
 
 
-def render_side_by_side_preview(
-    high_obj: bpy.types.Object,
-    low_obj: bpy.types.Object,
-    out_path: Path,
-) -> Path:
-    """Renderiza una comparativa visual completa (izquierda High-Poly, derecha Game-Ready)."""
+def export_lightweight_collider(low_obj: bpy.types.Object, out_dir: Path, stem: str, max_tris: int = 320) -> dict:
+    """Genera un colisionador convexo ultra-ligero (UCX_<stem>) para Unity/Unreal."""
+    log("Generando colisionador convexo ligero...")
+    col_obj = duplicate_object(low_obj, f"UCX_{stem}")
+    col_obj.data.materials.clear()
+
+    bm = bmesh.new()
+    bm.from_mesh(col_obj.data)
+    res = bmesh.ops.convex_hull(bm, input=bm.verts)
+    # Eliminar todo lo que no forme parte de la envolvente convexa
+    hull_geom = set(res.get("geom", []))
+    unused_verts = [v for v in bm.verts if v not in hull_geom]
+    if unused_verts:
+        bmesh.ops.delete(bm, geom=unused_verts, context="VERTS")
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(col_obj.data)
+    bm.free()
+    col_obj.data.update()
+
+    _, _, tris = mesh_poly_tri_counts(col_obj)
+    if tris > max_tris:
+        mod = col_obj.modifiers.new(name="ColDecimate", type="DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = max(0.05, max_tris / float(tris))
+        mod.use_collapse_triangulate = True
+        apply_modifier(col_obj, mod)
+
+    bpy.ops.object.select_all(action="DESELECT")
+    col_obj.select_set(True)
+    bpy.context.view_layer.objects.active = col_obj
+    col_path = out_dir / f"{stem}_collider.fbx"
+    bpy.ops.export_scene.fbx(
+        filepath=str(col_path),
+        use_selection=True,
+        axis_forward="-Z",
+        axis_up="Y",
+        apply_scale_options="FBX_SCALE_ALL",
+        bake_space_transform=True,
+        embed_textures=False,
+    )
+    v, p, t = mesh_poly_tri_counts(col_obj)
+    bpy.data.objects.remove(col_obj, do_unlink=True)
+    log(f"Colisionador ligero listo: {v} verts / {t} tris")
+    return {"path": str(col_path), "verts": v, "tris": t}
+
+
+def render_side_by_side_preview(high_obj: bpy.types.Object, low_obj: bpy.types.Object, out_path: Path) -> Path:
     log("Renderizando comparativa visual High-Poly vs Game-Ready...")
     scene = bpy.context.scene
     scene.render.resolution_x = 1280
@@ -677,7 +883,7 @@ def export_assets(
     lod_ratios: list[float],
     glb_image_format: str = "WEBP",
 ) -> dict:
-    log(f"Exportando GLB ({glb_image_format}) + FBX (Unity) + LODs...")
+    log(f"Exportando GLB ({glb_image_format}) + FBX (Unity) + LODs + Collider...")
     exports = {}
 
     def select_only(obj: bpy.types.Object):
@@ -697,11 +903,7 @@ def export_assets(
         export_materials="EXPORT",
     )
     try:
-        bpy.ops.export_scene.gltf(
-            **gltf_kwargs,
-            export_image_format=glb_image_format,
-            export_image_quality=92,
-        )
+        bpy.ops.export_scene.gltf(**gltf_kwargs, export_image_format=glb_image_format, export_image_quality=92)
     except TypeError:
         bpy.ops.export_scene.gltf(**gltf_kwargs)
     exports["glb_lod0"] = str(glb_path)
@@ -747,6 +949,10 @@ def export_assets(
         bpy.data.objects.remove(lod_obj, do_unlink=True)
 
     exports["lods"] = lod_stats
+
+    col_info = export_lightweight_collider(low_obj, out_dir, stem)
+    exports["collider_fbx"] = col_info["path"]
+    exports["collider_stats"] = {"verts": col_info["verts"], "tris": col_info["tris"]}
     return exports
 
 
@@ -773,7 +979,14 @@ def main() -> None:
         planar_angle_deg=float(cfg.get("planar_angle_deg", 0.0)),
         diag=diag,
     )
-    uv_engine = unwrap_lowpoly(low_obj, uv_margin=float(cfg.get("uv_margin", 0.0025)))
+    surface_dev = measure_surface_deviation(high_obj, low_obj, diag)
+    log(f"Desviacion silueta: media={surface_dev['mean_pct_diag']}% diag | p99={surface_dev['p99_pct_diag']}% diag")
+
+    uv_engine, uv_channels = unwrap_lowpoly_dual_uv(
+        low_obj,
+        uv_margin=float(cfg.get("uv_margin", 0.0025)),
+        create_lightmap_uv2=bool(cfg.get("create_lightmap_uv2", True)),
+    )
 
     device_used = configure_cycles(
         bpy.context.scene,
@@ -784,25 +997,22 @@ def main() -> None:
 
     tex_size = int(cfg["texture_size"])
     normal_space = cfg.get("normal_space", "opengl")
-    # Raycast ceñido para evitar cruces de rayos dentro de aspilleras y almenas
     extrusion = diag * float(cfg.get("extrusion_ratio", 0.006))
     max_ray = diag * float(cfg.get("max_ray_ratio", 0.025))
 
     _, bake_tex_node = setup_bake_target_material(low_obj)
 
     img_albedo = make_image("Bake_Albedo", tex_size, "sRGB")
-    saved = override_highpoly_with_emission(high_obj, "base_color")
+    saved = override_highpoly_universal(high_obj, "base_color")
     bake_pass(high_obj, low_obj, bake_tex_node, img_albedo, "EMIT", extrusion, max_ray)
     restore_highpoly_materials(saved)
     albedo_path = tex_dir / f"{stem}_albedo.png"
     save_image_png(img_albedo, albedo_path)
 
     img_orm = make_image("Bake_ORM", tex_size, "Non-Color")
-    saved = override_highpoly_with_emission(high_obj, "orm")
+    saved = override_highpoly_universal(high_obj, "orm")
     bake_pass(high_obj, low_obj, bake_tex_node, img_orm, "EMIT", extrusion, max_ray)
     restore_highpoly_materials(saved)
-    orm_path = tex_dir / f"{stem}_orm.png"
-    save_image_png(img_orm, orm_path)
 
     img_normal = make_image("Bake_Normal", tex_size, "Non-Color")
     bake_pass(high_obj, low_obj, bake_tex_node, img_normal, "NORMAL", extrusion, max_ray, normal_space)
@@ -814,6 +1024,11 @@ def main() -> None:
         img_ao = make_image("Bake_AO", max(512, tex_size // 4), "Non-Color")
         bake_pass(high_obj, low_obj, bake_tex_node, img_ao, "AO", extrusion, max_ray)
         save_image_png(img_ao, ao_path)
+        # Fusionar AO geometrico en el ORM ANTES de guardar ORM y exportar GLB
+        blend_ao_into_orm_image(img_orm, img_ao, geo_weight=float(cfg.get("geo_ao_weight", 0.55)))
+
+    orm_path = tex_dir / f"{stem}_orm.png"
+    save_image_png(img_orm, orm_path)
 
     build_final_pbr_material(low_obj, albedo_path, orm_path, normal_path)
     exports = export_assets(
@@ -838,7 +1053,9 @@ def main() -> None:
         "elapsed_sec": elapsed,
         "cycles_device": device_used,
         "uv_engine": uv_engine,
+        "uv_channels": uv_channels,
         "normalization": norm_info,
+        "surface_deviation": surface_dev,
         "highpoly": {"verts": hp_verts, "polys": hp_polys, "tris": hp_tris},
         "lowpoly": {"verts": lp_verts, "polys": lp_polys, "tris": lp_tris},
         "reduction_pct": round(100.0 * (1.0 - lp_tris / max(1, hp_tris)), 2),

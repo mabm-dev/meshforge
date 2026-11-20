@@ -35,6 +35,11 @@ from mathutils.bvhtree import BVHTree
 
 
 MIN_TRIS_LOD = 300
+# xatlas va muy lento con mallas rotas: un cuerpo de TRELLIS que el QEM no pudo bajar (77k tris, 5.377 aristas con
+# 3 o mas caras) tardo 361 s con xatlas y 39 s con Smart UV (torre, 20-nov). La lanza (71 de esas aristas) y el escudo
+# (136) iban bien. Va en numero, no en %: al bajar triangulos esas aristas se quedan y el % sube sin motivo.
+XATLAS_MAX_TRIS = 60_000
+XATLAS_MAX_ARISTAS_RARAS = 1_000
 
 
 def log(msg: str) -> None:
@@ -563,6 +568,17 @@ def _try_xatlas_unwrap(low_obj: bpy.types.Object, tex_size: int = 2048, padding_
     try:
         import xatlas  # type: ignore
     except ImportError:
+        return False
+
+    bm = bmesh.new()
+    bm.from_mesh(low_obj.data)
+    n_aristas = len(bm.edges)
+    raras = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+    tris_aprox = sum(len(f.verts) - 2 for f in bm.faces)
+    bm.free()
+    if tris_aprox > XATLAS_MAX_TRIS or raras > XATLAS_MAX_ARISTAS_RARAS:
+        log(f"xatlas omitido: {tris_aprox:,} tris y {raras:,} aristas con 3+ caras de {n_aristas:,} "
+            "(malla sin reducir o rota: con xatlas tardaria minutos). Se usa Smart UV.")
         return False
 
     log("Desplegando UVMap con xatlas (MIT)...")

@@ -14,9 +14,26 @@ class AssetPreset:
     normal_space: str  # "opengl" (Unity/Godot) | "directx" (Unreal)
     pack_unity_mask: bool
     generate_lods: tuple[float, ...]  # ratios respecto a target_faces
+    presupuesto_defecto: str = "fijo"  # "fijo" | "auto"
+    create_lightmap_uv2: bool = True
+    generate_collider: bool = True
 
 
 PRESETS: dict[str, AssetPreset] = {
+    "fulgor_edificio": AssetPreset(
+        name="fulgor_edificio",
+        description="Edificios de Fulgor Medieval (hasta 12k tris auto, 2K PBR + AO gris aparte, solo LOD0/LOD1, sin collider ni UV2).",
+        target_faces=12_000,
+        retopo_mode="staged_qem",
+        planar_angle_deg=0.0,
+        texture_size=2048,
+        normal_space="opengl",
+        pack_unity_mask=True,
+        generate_lods=(1.0, 0.5),
+        presupuesto_defecto="auto",
+        create_lightmap_uv2=False,
+        generate_collider=False,
+    ),
     "unity_architecture": AssetPreset(
         name="unity_architecture",
         description="Arquitectura Game-Ready para Unity (torres, muros, puertas). QEM multi-etapa + 4K PBR WebP.",

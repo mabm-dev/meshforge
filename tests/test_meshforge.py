@@ -12,10 +12,12 @@ from meshforge.presets import PRESETS
 from meshforge.qa import evaluate_asset_quality, evaluate_normal_map, evaluate_uv_fill
 from meshforge.textures import (
     delight_albedo,
+    export_grayscale_ao,
     generate_pbr_contact_sheet,
     merge_geo_ao_into_orm,
     pack_unity_mask_map,
     resize_normal_map_unit,
+    sanitize_normal_map,
 )
 
 
@@ -195,3 +197,102 @@ def test_blender_worker_sin_cortes_con_paso_en_colecciones_bpy():
     import re
     fuente = (Path(__file__).resolve().parents[1] / "src" / "meshforge" / "blender_worker.py").read_text(encoding="utf-8")
     assert not re.search(r"\.(vertices|polygons|edges|loops|faces)\[[^\]]*::", fuente)
+
+
+def test_preset_fulgor_edificio_cumple_especificacion(tmp_path: Path):
+    assert "fulgor_edificio" in PRESETS
+    p = PRESETS["fulgor_edificio"]
+    assert p.target_faces == 12_000
+    assert p.presupuesto_defecto == "auto"
+    assert p.texture_size == 2048
+    assert p.generate_lods == (1.0, 0.5)
+    assert p.create_lightmap_uv2 is False
+    assert p.generate_collider is False
+
+    # QA no debe penalizar la ausencia intencionada de UV2 ni de colisionador
+    alb_p = tmp_path / "textures" / "torre_albedo.png"
+    alb_p.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.full((64, 64, 3), (150, 130, 110), dtype=np.uint8), mode="RGB").save(alb_p)
+    rng = np.random.default_rng(7)
+    xy = rng.normal(0.0, 0.12, size=(64, 64, 2)).astype(np.float32)
+    z = np.sqrt(np.clip(1.0 - np.sum(xy**2, axis=-1, keepdims=True), 0.1, 1.0))
+    vecs = np.concatenate([xy, z], axis=-1)
+    norm_u8 = np.clip(np.round((vecs * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    norm_p = tmp_path / "textures" / "torre_normal.png"
+    Image.fromarray(norm_u8, mode="RGB").save(norm_p)
+
+    report = {
+        "stem": "torre",
+        "highpoly": {"tris": 698_000},
+        "lowpoly": {"tris": 11_800},
+        "uv_channels": ["UVMap"],
+        "surface_deviation": {"mean_pct_diag": 0.09, "p99_pct_diag": 0.40},
+        "textures": {"albedo": str(alb_p), "normal": str(norm_p)},
+        "exports": {"fbx_lod0": "torre_unity_LOD0.fbx", "lods": [{"lod": 1, "tris": 5_900}], "collider_fbx": None},
+    }
+    qa = evaluate_asset_quality(report, target_faces=p.target_faces, expect_uv2=p.create_lightmap_uv2, expect_collider=p.generate_collider)
+    assert qa["score"] == 100
+    assert not any("UV2" in w or "Collider" in w for w in qa["warnings"])
+
+
+def test_sanitize_normal_map_corrige_fondo_negro_e_invertidos(tmp_path: Path):
+    # Simula un mapa con 8% fondo negro (sin impacto) y 5% vectores Z invertidos (cara trasera)
+    arr = np.full((100, 100, 3), (128, 128, 255), dtype=np.uint8)
+    arr[:8, :, :] = (0, 0, 0)          # sin impacto -> (-1, -1, -1)
+    arr[8:13, :, :] = (160, 140, 40)   # Z negativo -> cara trasera
+    norm_p = tmp_path / "normal_roto.png"
+    Image.fromarray(arr, mode="RGB").save(norm_p)
+
+    before = evaluate_normal_map(norm_p)
+    assert before["positive_z_pct"] < 90.0
+    assert before["unit_valid_pct"] < 95.0
+
+    diag = sanitize_normal_map(norm_p)
+    after = evaluate_normal_map(norm_p)
+    assert diag["raw_positive_z_pct"] < 90.0
+    assert diag["unhit_pct"] >= 7.5
+    assert diag["flipped_pct"] >= 4.5
+    assert after["positive_z_pct"] > 99.0
+    assert after["unit_valid_pct"] > 99.0
+
+
+def test_export_grayscale_ao_es_un_canal_y_en_manifiesto(tmp_path: Path):
+    orm = np.zeros((32, 32, 3), dtype=np.uint8)
+    orm[:, :, 0] = 210  # R = AO
+    orm[:, :, 1] = 150  # G = Roughness
+    orm[:, :, 2] = 0    # B = Metallic
+    orm_p = tmp_path / "textures" / "casa_orm.png"
+    orm_p.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(orm, mode="RGB").save(orm_p)
+
+    ao_p = tmp_path / "textures" / "casa_ao.png"
+    export_grayscale_ao(orm_p, ao_p, target_size=(64, 64))
+    ao_img = Image.open(ao_p)
+    assert ao_img.mode == "L"
+    assert ao_img.size == (64, 64)
+    assert int(np.asarray(ao_img)[0, 0]) == 210
+
+    report = {
+        "textures": {"albedo": str(tmp_path / "textures" / "casa_albedo.png"), "normal": "", "ao": str(ao_p), "orm": str(orm_p)},
+        "exports": {"fbx_lod0": str(tmp_path / "casa_unity_LOD0.fbx"), "lods": [], "collider_fbx": None},
+    }
+    manifest_p = write_unity_manifest(tmp_path, "casa", report)
+    manifest_txt = manifest_p.read_text(encoding="utf-8")
+    assert '"ao": "textures/casa_ao.png"' in manifest_txt
+
+
+def test_normalize_transform_no_gira_el_modelo():
+    """Fulgor decide hacia donde mira la puerta antes de llamar a MeshForge: normalize_transform nunca debe rotar."""
+    import ast
+    fuente = (Path(__file__).resolve().parents[1] / "src" / "meshforge" / "blender_worker.py").read_text(encoding="utf-8")
+    tree = ast.parse(fuente)
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "normalize_transform")
+    fn_src = ast.get_source_segment(fuente, fn) or ""
+
+    # Nunca asignar rotacion ni aplicar rotation=True
+    assert "rotation=True" not in fn_src
+    assert "rotation_euler =" not in fn_src
+    assert "rotation_quaternion =" not in fn_src
+    assert "rotation_axis_angle =" not in fn_src
+    assert "transform_apply(location=True, rotation=False, scale=False)" in fn_src
+    assert "transform_apply(location=False, rotation=False, scale=True)" in fn_src

@@ -30,7 +30,12 @@ def evaluate_normal_map(normal_path: str | Path) -> dict:
     }
 
 
-def evaluate_asset_quality(report: dict, target_faces: int) -> dict:
+def evaluate_asset_quality(
+    report: dict,
+    target_faces: int,
+    expect_uv2: bool = True,
+    expect_collider: bool = True,
+) -> dict:
     """Calcula puntuacion objetiva 0-100, grado (S/A/B/C/F) y alertas tecnicas."""
     score = 100.0
     warnings: list[str] = []
@@ -90,11 +95,11 @@ def evaluate_asset_quality(report: dict, target_faces: int) -> dict:
             score -= 10.0
             warnings.append("Normal Map casi plano: comprobar distancia de raycast / cage_extrusion.")
 
-    # 5. Verificacion de extras Game-Ready (UV2 Lightmap + Collider)
-    if report.get("uv_channels") and len(report["uv_channels"]) < 2:
+    # 5. Verificacion de extras Game-Ready (UV2 Lightmap + Collider, solo si el preset los pide)
+    if expect_uv2 and report.get("uv_channels") and len(report["uv_channels"]) < 2:
         score -= 5.0
         warnings.append("Falta canal UV2 para Lightmaps.")
-    if not report.get("exports", {}).get("collider_fbx"):
+    if expect_collider and not report.get("exports", {}).get("collider_fbx"):
         score -= 5.0
         warnings.append("No se genero colisionador ligero (_collider.fbx).")
 

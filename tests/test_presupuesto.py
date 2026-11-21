@@ -2,12 +2,15 @@
 
 from meshforge.presupuesto import (
     MODOS_PRESUPUESTO,
+    ToleranciaLOD,
     ToleranciaSilueta,
+    buscar_lod,
     buscar_presupuesto,
     dentro_de_tolerancia,
     peor_desviacion,
     siguiente_objetivo,
     tolerancia_desde_config,
+    tolerancia_lod_por_defecto,
 )
 
 
@@ -92,3 +95,85 @@ def test_el_worker_solo_rehace_con_voxel_si_el_qem_se_atasca():
     assert "tris_qem > objetivo * UMBRAL_ATASCO_QEM" in fuente
     assert "if tris_voxel < tris_qem:" in fuente
     assert '"base": base_info,' in fuente
+
+
+def test_tolerancia_lod_por_defecto_mas_permisiva_en_niveles_lejanos():
+    t1 = tolerancia_lod_por_defecto(1)
+    t2 = tolerancia_lod_por_defecto(2)
+    assert t2.media_pct > t1.media_pct
+    assert t2.p99_pct > t1.p99_pct
+
+
+def test_buscar_lod_acepta_al_primer_intento():
+    decisiones = []
+    tol = ToleranciaLOD(media_pct=0.25, p99_pct=1.0)
+    info = buscar_lod(
+        objetivo_inicial=6_000,
+        tris_anterior=12_000,
+        probar=lambda obj: (obj, _desv(0.10, 0.40, 0.12, 0.45)),
+        resolver=lambda ok, origen: decisiones.append((ok, origen)),
+        tol=tol,
+    )
+    assert info["aceptado"] is True
+    assert info["origen"] == "lod0"
+    assert info["tris"] == 6_000
+    assert info["peor_media_pct"] == 0.12
+    assert info["peor_p99_pct"] == 0.45
+    assert decisiones == [(True, "lod0")]
+
+
+def test_buscar_lod_sube_triangulos_cuando_se_rompe():
+    decisiones = []
+    tol = ToleranciaLOD(media_pct=0.25, p99_pct=1.0, paso_subida=1.35, ratio_max_anterior=0.85)
+    # Con menos de 4.500 tris se colapsa; por encima aguanta.
+    def probar(obj):
+        if obj < 4_500:
+            return obj, _desv(0.80, 3.50, 0.90, 4.00)
+        return obj, _desv(0.15, 0.70, 0.18, 0.75)
+
+    info = buscar_lod(
+        objetivo_inicial=3_000,
+        tris_anterior=6_000,
+        probar=probar,
+        resolver=lambda ok, origen: decisiones.append((ok, origen)),
+        tol=tol,
+    )
+    assert info["aceptado"] is True
+    assert info["tris"] >= 4_500
+    assert info["tris"] < 6_000 * 0.85
+    assert decisiones[-1] == (True, "lod0")
+    assert any(not ok for ok, _ in decisiones[:-1])
+
+
+def test_buscar_lod_recurre_a_base_alta_si_lod0_falla():
+    decisiones = []
+    tol = ToleranciaLOD(media_pct=0.25, p99_pct=1.0)
+    # Desde LOD0 se rompe en 3.000 tris, pero desde base_alta (ej. voxel) aguanta bien.
+    info = buscar_lod(
+        objetivo_inicial=3_000,
+        tris_anterior=6_000,
+        probar=lambda obj: (obj, _desv(0.90, 4.20, 1.10, 5.00)),
+        resolver=lambda ok, origen: decisiones.append((ok, origen)),
+        tol=tol,
+        probar_alternativa=lambda obj: (obj, _desv(0.14, 0.65, 0.16, 0.72)),
+    )
+    assert info["aceptado"] is True
+    assert info["origen"] == "base_alta"
+    assert info["tris"] == 3_000
+    assert decisiones == [(False, "lod0"), (True, "base_alta")]
+
+
+def test_buscar_lod_descarta_si_no_ahorra_sobre_el_anterior():
+    decisiones = []
+    tol = ToleranciaLOD(media_pct=0.20, p99_pct=0.80, paso_subida=1.4, ratio_max_anterior=0.85)
+    # Siempre se rompe, incluso subiendo triangulos hasta el tope.
+    info = buscar_lod(
+        objetivo_inicial=3_000,
+        tris_anterior=6_000,
+        probar=lambda obj: (obj, _desv(0.90, 4.00, 0.95, 4.50)),
+        resolver=lambda ok, origen: decisiones.append((ok, origen)),
+        tol=tol,
+    )
+    assert info["aceptado"] is False
+    assert info["motivo"] == "silueta_fuera_de_tolerancia"
+    assert all(not ok for ok, _ in decisiones)

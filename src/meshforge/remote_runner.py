@@ -25,6 +25,7 @@ DEFAULT_REMOTE_BLENDER = os.environ.get(
     r"D:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
 )
 DEFAULT_REMOTE_WORK = os.environ.get("MESHFORGE_REMOTE_WORK", r"D:\IA\meshforge_jobs")
+DEFAULT_REMOTE_BLENDER_DEPS = os.environ.get("MESHFORGE_REMOTE_BLENDER_DEPS", r"D:\IA\meshforge\deps_blender")
 
 
 @dataclass
@@ -32,6 +33,7 @@ class RemoteTowerConfig:
     ssh_host: str = DEFAULT_SSH_HOST
     ssh_key: str | None = DEFAULT_SSH_KEY
     remote_blender: str = DEFAULT_REMOTE_BLENDER
+    remote_blender_deps: str = DEFAULT_REMOTE_BLENDER_DEPS
     remote_work_root: str = DEFAULT_REMOTE_WORK
     remote_input_path: str | None = None
     require_free_gpu: bool = True
@@ -170,8 +172,13 @@ def run_blender_remote(
             _run_scp(remote, [str(local_cfg), f"{remote.ssh_host}:{remote_cfg}"], "subir config.json")
 
             print(f"[meshforge] Ejecutando Blender en {remote.ssh_host}...", flush=True)
+            deps_prefix = (
+                f"if (Test-Path '{remote.remote_blender_deps}') {{ $env:MESHFORGE_BLENDER_DEPS = '{remote.remote_blender_deps}' }}; "
+                if remote.remote_blender_deps
+                else ""
+            )
             blender_script = (
-                f"& '{remote.remote_blender}' --background --factory-startup --python-exit-code 1 "
+                f"{deps_prefix}& '{remote.remote_blender}' --background --factory-startup --python-exit-code 1 "
                 f"--python '{remote_worker}' -- --config '{remote_cfg}'"
             )
             _run_ssh_ps(remote, blender_script, "ejecutar Blender en la torre", stream=True)
@@ -191,7 +198,7 @@ def run_blender_remote(
     report["remote_job_dir"] = remote_job_dir if remote.keep_remote else None
     stem = config["stem"]
     tex_dir = output_dir / "textures"
-    for key in ("albedo", "orm", "normal", "ao_geo"):
+    for key in ("albedo", "orm", "normal", "ao_geo", "ao"):
         val = report.get("textures", {}).get(key)
         if val:
             report["textures"][key] = str(tex_dir / Path(val).name)
@@ -203,7 +210,11 @@ def run_blender_remote(
         report["exports"]["collider_fbx"] = str(output_dir / f"{stem}_collider.fbx")
     if report.get("exports", {}).get("preview_png"):
         report["exports"]["preview_png"] = str(output_dir / f"{stem}_preview_compare.png")
+    if report.get("exports", {}).get("preview_lod0_png"):
+        report["exports"]["preview_lod0_png"] = str(output_dir / Path(report["exports"]["preview_lod0_png"]).name)
     for lod in report.get("exports", {}).get("lods", []):
         lod["fbx"] = str(output_dir / Path(lod["fbx"]).name)
+        if lod.get("preview_png"):
+            lod["preview_png"] = str(output_dir / Path(lod["preview_png"]).name)
 
     return report

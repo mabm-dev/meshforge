@@ -16,9 +16,11 @@ from meshforge.qa import evaluate_asset_quality
 from meshforge.remote_runner import RemoteTowerConfig, run_blender_remote
 from meshforge.textures import (
     delight_albedo,
+    export_grayscale_ao,
     generate_pbr_contact_sheet,
     pack_unity_mask_map,
     resize_normal_map_unit,
+    sanitize_normal_map,
 )
 
 
@@ -131,6 +133,7 @@ def write_unity_manifest(out_dir: Path, stem: str, report: dict) -> Path:
         "collider_fbx": rel(exports.get("collider_fbx")),
         "albedo": rel(textures.get("albedo")),
         "normal": rel(textures.get("normal")),
+        "ao": rel(textures.get("ao")),
         "unity_mask_map": rel(textures.get("unity_mask_map")),
         "orm": rel(textures.get("orm")),
     }
@@ -152,18 +155,22 @@ def refine_asset(
     blender_path: str | None = None,
     remote_config: RemoteTowerConfig | None = None,
     prefer_gpu: bool = True,
-    presupuesto: str = "fijo",
+    presupuesto: str | None = None,
 ) -> dict:
     """Ejecuta el pipeline completo High-Poly -> Game-Ready + post-proceso PBR + Quality Gate 0-100.
 
     presupuesto="auto": el objetivo del preset es el maximo y se baja mientras la silueta no cambie (presupuesto.py).
+    Si es None, usa el modo por defecto del preset.
     """
     if preset_name not in PRESETS:
         raise ValueError(f"Preset desconocido: {preset_name!r}. Opciones: {list(PRESETS)}")
     if runner not in ("ssh", "local"):
         raise ValueError(f"Runner invalido: {runner!r}. Usa 'ssh' (torre) o 'local'.")
-    if presupuesto not in MODOS_PRESUPUESTO:
-        raise ValueError(f"Presupuesto invalido: {presupuesto!r}. Opciones: {list(MODOS_PRESUPUESTO)}")
+
+    preset = PRESETS[preset_name]
+    effective_presupuesto = presupuesto or preset.presupuesto_defecto
+    if effective_presupuesto not in MODOS_PRESUPUESTO:
+        raise ValueError(f"Presupuesto invalido: {effective_presupuesto!r}. Opciones: {list(MODOS_PRESUPUESTO)}")
 
     in_path = Path(input_path).resolve()
     if runner == "local" or not (remote_config and remote_config.remote_input_path):
@@ -172,7 +179,6 @@ def refine_asset(
 
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    preset = PRESETS[preset_name]
     worker = Path(__file__).with_name("blender_worker.py").resolve()
     input_size_mb = round(in_path.stat().st_size / (1024 * 1024), 2) if in_path.exists() else 0.0
     effective_faces = int(target_faces or preset.target_faces)
@@ -189,8 +195,9 @@ def refine_asset(
         "target_height_m": target_height_m,
         "prefer_gpu": prefer_gpu,
         "bake_geo_ao": True,
-        "create_lightmap_uv2": True,
-        "presupuesto": presupuesto,
+        "create_lightmap_uv2": preset.create_lightmap_uv2,
+        "generate_collider": preset.generate_collider,
+        "presupuesto": effective_presupuesto,
     }
 
     if runner == "ssh":
@@ -253,6 +260,18 @@ def refine_asset(
             resize_normal_map_unit(textures["normal"], downsample_tex_to)
         report["downsampled_texture_size"] = downsample_tex_to
 
+    # 2.5. Extraer oclusion lineal en escala de grises (L) al tamaño y UV del Albedo
+    if textures.get("orm") and Path(textures["orm"]).exists():
+        albedo_size = None
+        if textures.get("albedo") and Path(textures["albedo"]).exists():
+            from PIL import Image
+
+            with Image.open(textures["albedo"]) as alb_img:
+                albedo_size = alb_img.size
+        ao_final_path = out_dir / "textures" / f"{in_path.stem}_ao.png"
+        export_grayscale_ao(textures["orm"], ao_final_path, target_size=albedo_size)
+        textures["ao"] = str(ao_final_path)
+
     # 3. Unity Mask Map (ORM ya trae AO geometrico fusionado desde Blender, asi que no duplicamos AO)
     if preset.pack_unity_mask and textures.get("orm") and Path(textures["orm"]).exists():
         mask_path = out_dir / "textures" / f"{in_path.stem}_unity_mask_map.png"
@@ -278,7 +297,12 @@ def refine_asset(
         "output_glb_mb": out_size_mb,
         "size_reduction_pct": round(100.0 * (1.0 - out_size_mb / max(0.01, input_size_mb)), 2) if input_size_mb else None,
     }
-    report["qa"] = evaluate_asset_quality(report, target_faces=effective_faces)
+    report["qa"] = evaluate_asset_quality(
+        report,
+        target_faces=effective_faces,
+        expect_uv2=preset.create_lightmap_uv2,
+        expect_collider=preset.generate_collider,
+    )
 
     report_path = out_dir / f"{in_path.stem}_report.json"
     save_report(report, report_path)

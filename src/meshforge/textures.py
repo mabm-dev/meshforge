@@ -108,6 +108,76 @@ def resize_normal_map_unit(normal_path: str | Path, target_size: int, output_pat
     return dst
 
 
+def sanitize_normal_map(normal_path: str | Path, output_path: str | Path | None = None) -> dict:
+    """Corrige texeles sin impacto (fondo negro/gris) o con Z invertido y renormaliza a longitud unitaria.
+
+    Devuelve estadisticas antes/despues para diagnostico en el informe.
+    """
+    src = Path(normal_path)
+    dst = Path(output_path) if output_path else src
+    img = Image.open(src).convert("RGB")
+    raw = (np.asarray(img, dtype=np.float32) / 255.0) * 2.0 - 1.0
+    raw_len = np.linalg.norm(raw, axis=-1)
+
+    raw_pos_z = float(100.0 * (raw[:, :, 2] > 0.05).mean())
+    raw_unit = float(100.0 * ((raw_len >= 0.85) & (raw_len <= 1.15)).mean())
+
+    # Texeles sin impacto: negro puro (0,0,0 -> -1,-1,-1) o gris neutro (0.5,0.5,0.5 -> 0,0,0) o longitud anomala
+    unhit = (raw_len < 0.25) | (raw_len > 1.45)
+    # Texeles con Z <= 0 (normal invertida por golpear cara trasera): reflejar Z positivo o neutro si casi plano
+    flipped = (~unhit) & (raw[:, :, 2] <= 0.05)
+
+    fixed = raw.copy()
+    if np.any(unhit):
+        fixed[unhit] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    if np.any(flipped):
+        # Invertir el vector completo para mantener coherencia tangente si viene de cara trasera
+        inv = -fixed[flipped]
+        inv[:, 2] = np.maximum(inv[:, 2], 0.15)
+        fixed[flipped] = inv
+
+    lengths = np.linalg.norm(fixed, axis=-1, keepdims=True)
+    fixed = np.where(lengths > 1e-5, fixed / np.maximum(lengths, 1e-5), np.array([0.0, 0.0, 1.0], dtype=np.float32))
+    # Garantizar Z minimo positivo tras cuantizacion 8-bit
+    fixed[:, :, 2] = np.maximum(fixed[:, :, 2], 0.10)
+    fixed = fixed / np.maximum(np.linalg.norm(fixed, axis=-1, keepdims=True), 1e-5)
+
+    out_u8 = np.clip(np.round((fixed * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(out_u8, mode="RGB").save(dst)
+
+    final_arr = (out_u8.astype(np.float32) / 255.0) * 2.0 - 1.0
+    final_len = np.linalg.norm(final_arr, axis=-1)
+    return {
+        "raw_positive_z_pct": round(raw_pos_z, 2),
+        "raw_unit_valid_pct": round(raw_unit, 2),
+        "unhit_pct": round(float(100.0 * unhit.mean()), 2),
+        "flipped_pct": round(float(100.0 * flipped.mean()), 2),
+        "final_positive_z_pct": round(float(100.0 * (final_arr[:, :, 2] > 0.05).mean()), 2),
+        "final_unit_valid_pct": round(float(100.0 * ((final_len >= 0.85) & (final_len <= 1.15)).mean()), 2),
+    }
+
+
+def export_grayscale_ao(
+    orm_path: str | Path,
+    output_path: str | Path,
+    target_size: tuple[int, int] | None = None,
+) -> Path:
+    """Extrae la oclusion final (canal R del ORM ya fusionado con AO geometrico) en escala de grises lineal (L).
+
+    Sirve directamente como `_OcclusionMap` en Unity (ej. sombreador `Fulgor/Terreno`), con el mismo mapa
+    de texturas y resolucion que el color.
+    """
+    orm_img = Image.open(orm_path).convert("RGB")
+    ao_l = orm_img.getchannel("R")
+    if target_size and ao_l.size != target_size:
+        ao_l = ao_l.resize(target_size, Image.Resampling.LANCZOS)
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ao_l.save(dest)
+    return dest
+
+
 def pack_unity_mask_map(
     orm_path: str | Path,
     output_path: str | Path,

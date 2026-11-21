@@ -430,12 +430,25 @@ def rehacer_base_con_voxel(
     diag: float,
     stage_log: list[dict],
     fraccion_diag: float = VOXEL_FRACCION_DIAG,
+    *,
+    solidify_factor: float = 0.0,
+    smooth_iters: int = 0,
+    shrinkwrap: bool = False,
 ) -> tuple[bpy.types.Object, bpy.types.Object]:
     """Low-Poly a partir de un voxel remesh del High-Poly: cerrado y sin aristas con 3+ caras, asi el QEM si reduce."""
     low = duplicate_object(high_obj, "LowPoly_voxel")
     low.data.materials.clear()
     clean_mesh_geometry(low, merge_dist=0.00008)
     voxel = max(diag * fraccion_diag, 0.0001)
+
+    if solidify_factor > 0.0:
+        sol = low.modifiers.new(name="PreVoxelSolidify", type="SOLIDIFY")
+        sol.thickness = voxel * solidify_factor
+        sol.offset = 0.0
+        sol.use_even_offset = True
+        apply_modifier(low, sol)
+        log(f"Solidify previo a voxel: {sol.thickness * 1000:.2f} mm para proteger laminas finas")
+
     low.data.remesh_voxel_size = voxel
     low.data.remesh_voxel_adaptivity = 0.0
     bpy.ops.object.select_all(action="DESELECT")
@@ -443,6 +456,12 @@ def rehacer_base_con_voxel(
     bpy.context.view_layer.objects.active = low
     log(f"Voxel remesh de la base ({voxel * 1000:.2f} mm)...")
     bpy.ops.object.voxel_remesh()
+    if smooth_iters > 0:
+        sm = low.modifiers.new(name="PostVoxelSmooth", type="SMOOTH")
+        sm.factor = 0.35
+        sm.iterations = int(smooth_iters)
+        apply_modifier(low, sm)
+
     v, p, t = mesh_poly_tri_counts(low)
     stage_log.append({"stage": "voxel_remesh", "voxel_mm": round(voxel * 1000, 2), "verts": v, "polys": p, "tris": t})
     mid_target = min(120_000, max(target_faces * 5, 80_000))
@@ -450,6 +469,12 @@ def rehacer_base_con_voxel(
         run_qem_stages(low, mid_target, stage_log, "qem_voxel_pre")
     base_voxel = duplicate_object(low, "BaseAlta_Voxel")
     run_qem_stages(low, target_faces, stage_log, "qem_voxel")
+    if shrinkwrap:
+        sw = low.modifiers.new(name="VoxelShrinkwrap", type="SHRINKWRAP")
+        sw.target = high_obj
+        sw.wrap_method = "NEAREST_SURFACEPOINT"
+        sw.wrap_mode = "ON_SURFACE"
+        apply_modifier(low, sw)
     clean_mesh_geometry(low, merge_dist=0.00004)
     bpy.ops.object.select_all(action="DESELECT")
     low.select_set(True)
@@ -459,6 +484,43 @@ def rehacer_base_con_voxel(
     stage_log.append({"stage": "final_lowpoly_voxel", "verts": v, "polys": p, "tris": t})
     log(f"Low-Poly desde voxel: {v:,} verts / {t:,} tris")
     return low, base_voxel
+
+
+def simplificar_desde_atascada(
+    low_atascada: bpy.types.Object,
+    target_faces: int,
+    stage_log: list[dict],
+) -> bpy.types.Object:
+    """Respaldo sin voxeles: limpia con Planar suave y aplica DECIMATE directo sobre la malla atascada."""
+    cand = duplicate_object(low_atascada, "LowPoly_qem_respaldo")
+    mod_p = cand.modifiers.new(name="RespaldoPlanar", type="DECIMATE")
+    mod_p.decimate_type = "DISSOLVE"
+    mod_p.angle_limit = math.radians(2.0)
+    mod_p.use_dissolve_boundaries = False
+    apply_modifier(cand, mod_p)
+
+    mod_t = cand.modifiers.new(name="RespaldoTri", type="TRIANGULATE")
+    mod_t.quad_method = "BEAUTY"
+    mod_t.ngon_method = "BEAUTY"
+    apply_modifier(cand, mod_t)
+
+    _, _, cur_tris = mesh_poly_tri_counts(cand)
+    if cur_tris > target_faces:
+        mod_c = cand.modifiers.new(name="RespaldoDecimate", type="DECIMATE")
+        mod_c.decimate_type = "COLLAPSE"
+        mod_c.ratio = max(0.01, min(0.99, target_faces / float(cur_tris)))
+        mod_c.use_collapse_triangulate = True
+        apply_modifier(cand, mod_c)
+
+    clean_mesh_geometry(cand, merge_dist=0.00004)
+    bpy.ops.object.select_all(action="DESELECT")
+    cand.select_set(True)
+    bpy.context.view_layer.objects.active = cand
+    bpy.ops.object.shade_smooth()
+    v, p, t = mesh_poly_tri_counts(cand)
+    stage_log.append({"stage": "qem_respaldo", "verts": v, "polys": p, "tris": t})
+    log(f"Respaldo DECIMATE directo desde malla atascada: {v:,} verts / {t:,} tris")
+    return cand
 
 
 def measure_surface_deviation(high_obj: bpy.types.Object, low_obj: bpy.types.Object, diag: float) -> dict:
@@ -1530,6 +1592,9 @@ def main() -> None:
         planar_angle_deg=float(cfg.get("planar_angle_deg", 0.0)),
         diag=diag,
     )
+    bvh_alto = BVHTree.FromObject(high_obj, bpy.context.evaluated_depsgraph_get())
+    muestra_alto = _coordenadas(high_obj, 12000)
+
     # Plan B: si el QEM se ha atascado (malla rota), se rehace la base con voxel remesh.
     objetivo = int(cfg["target_faces"])
     _, _, tris_qem = mesh_poly_tri_counts(low_obj)
@@ -1538,20 +1603,88 @@ def main() -> None:
         log(f"El QEM se ha quedado en {tris_qem:,} tris (objetivo {objetivo:,}): malla rota, se rehace la base con voxel remesh.")
         t_voxel = time.perf_counter()
         fraccion = float(cfg.get("voxel_fraccion_diag", VOXEL_FRACCION_DIAG))
+        p99_qem = medir_desviacion_dos_lados(low_obj, diag, bvh_alto, muestra_alto)["alto_a_bajo"]["p99_pct_diag"]
+
         voxel_obj, base_voxel = rehacer_base_con_voxel(high_obj, objetivo, diag, stage_log, fraccion)
         _, _, tris_voxel = mesh_poly_tri_counts(voxel_obj)
-        if tris_voxel < tris_qem:
-            bpy.data.objects.remove(low_obj, do_unlink=True)
-            bpy.data.objects.remove(base_alta_obj, do_unlink=True)
-            voxel_obj.name = "LowPoly"
-            low_obj = voxel_obj
-            base_alta_obj = base_voxel
-            base_info = {"metodo": "voxel", "voxel_mm": round(max(diag * fraccion, 0.0001) * 1000, 2),
-                         "tris_qem_atascado": tris_qem, "segundos": round(time.perf_counter() - t_voxel, 1)}
-        else:
-            bpy.data.objects.remove(voxel_obj, do_unlink=True)
-            bpy.data.objects.remove(base_voxel, do_unlink=True)
-            base_info = {"metodo": "qem", "voxel_descartado": True, "tris_voxel": tris_voxel}
+        p99_voxel = medir_desviacion_dos_lados(voxel_obj, diag, bvh_alto, muestra_alto)["alto_a_bajo"]["p99_pct_diag"]
+        variante_voxel = "fino"
+        fraccion_usada = fraccion
+        log(f"Plan B voxel fino: {tris_voxel:,} tris | High->Low p99={p99_voxel}% (atascada={p99_qem}%)")
+
+        # Si el voxel fino perfora laminas finas (p99 > 0.95 %), probar voxel mas grueso con solidify + smooth + shrinkwrap.
+        if p99_voxel > 0.95:
+            fraccion_gruesa = max(fraccion * 2.5, 0.0025)
+            log(f"Voxel fino supera 0.95% en High->Low p99 ({p99_voxel}%): probando voxel grueso protegido ({fraccion_gruesa * diag * 1000:.2f} mm)...")
+            voxel_b, base_voxel_b = rehacer_base_con_voxel(
+                high_obj,
+                objetivo,
+                diag,
+                stage_log,
+                fraccion_gruesa,
+                solidify_factor=0.0,
+                smooth_iters=2,
+                shrinkwrap=True,
+            )
+            _, _, tris_b = mesh_poly_tri_counts(voxel_b)
+            p99_b = medir_desviacion_dos_lados(voxel_b, diag, bvh_alto, muestra_alto)["alto_a_bajo"]["p99_pct_diag"]
+            log(f"Plan B voxel grueso protegido: {tris_b:,} tris | High->Low p99={p99_b}%")
+            if p99_b < p99_voxel:
+                bpy.data.objects.remove(voxel_obj, do_unlink=True)
+                bpy.data.objects.remove(base_voxel, do_unlink=True)
+                voxel_obj, base_voxel = voxel_b, base_voxel_b
+                tris_voxel, p99_voxel = tris_b, p99_b
+                variante_voxel = "grueso_suave"
+                fraccion_usada = fraccion_gruesa
+            else:
+                bpy.data.objects.remove(voxel_b, do_unlink=True)
+                bpy.data.objects.remove(base_voxel_b, do_unlink=True)
+
+        # Si el mejor voxel sigue rompiendo silueta (> 0.95 %), probar DECIMATE directo sobre la malla atascada.
+        elegido_respaldo = False
+        if p99_voxel > 0.95 and p99_voxel > p99_qem:
+            cand_resp = simplificar_desde_atascada(low_obj, objetivo, stage_log)
+            _, _, tris_resp = mesh_poly_tri_counts(cand_resp)
+            p99_resp = medir_desviacion_dos_lados(cand_resp, diag, bvh_alto, muestra_alto)["alto_a_bajo"]["p99_pct_diag"]
+            log(f"Plan B respaldo DECIMATE directo: {tris_resp:,} tris | High->Low p99={p99_resp}%")
+            if tris_resp <= objetivo * UMBRAL_ATASCO_QEM and p99_resp < p99_voxel:
+                bpy.data.objects.remove(voxel_obj, do_unlink=True)
+                bpy.data.objects.remove(base_voxel, do_unlink=True)
+                bpy.data.objects.remove(low_obj, do_unlink=True)
+                cand_resp.name = "LowPoly"
+                low_obj = cand_resp
+                elegido_respaldo = True
+                base_info = {
+                    "metodo": "qem_respaldo",
+                    "tris_qem_atascado": tris_qem,
+                    "p99_qem_pct": p99_qem,
+                    "p99_voxel_descartado_pct": p99_voxel,
+                    "p99_respaldo_pct": p99_resp,
+                    "segundos": round(time.perf_counter() - t_voxel, 1),
+                }
+            else:
+                bpy.data.objects.remove(cand_resp, do_unlink=True)
+
+        if not elegido_respaldo:
+            if tris_voxel < tris_qem:
+                bpy.data.objects.remove(low_obj, do_unlink=True)
+                bpy.data.objects.remove(base_alta_obj, do_unlink=True)
+                voxel_obj.name = "LowPoly"
+                low_obj = voxel_obj
+                base_alta_obj = base_voxel
+                base_info = {
+                    "metodo": "voxel",
+                    "variante": variante_voxel,
+                    "voxel_mm": round(max(diag * fraccion_usada, 0.0001) * 1000, 2),
+                    "tris_qem_atascado": tris_qem,
+                    "p99_qem_pct": p99_qem,
+                    "p99_voxel_pct": p99_voxel,
+                    "segundos": round(time.perf_counter() - t_voxel, 1),
+                }
+            else:
+                bpy.data.objects.remove(voxel_obj, do_unlink=True)
+                bpy.data.objects.remove(base_voxel, do_unlink=True)
+                base_info = {"metodo": "qem", "voxel_descartado": True, "tris_voxel": tris_voxel}
 
     presupuesto_info = None
     if str(cfg.get("presupuesto", "fijo")) == "auto":
@@ -1559,9 +1692,6 @@ def main() -> None:
         if presupuesto_info is not None:
             _, _, tris_final = mesh_poly_tri_counts(low_obj)
             stage_log.append({"stage": "presupuesto_auto", "tris": tris_final})
-
-    bvh_alto = BVHTree.FromObject(high_obj, bpy.context.evaluated_depsgraph_get())
-    muestra_alto = _coordenadas(high_obj, 12000)
 
     surface_dev = measure_surface_deviation(high_obj, low_obj, diag)
     # Tambien en la otra direccion (High -> Low): lo que se ha perdido, que la medida de un solo lado no ve.

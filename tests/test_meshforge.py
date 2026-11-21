@@ -296,3 +296,53 @@ def test_normalize_transform_no_gira_el_modelo():
     assert "rotation_axis_angle =" not in fn_src
     assert "transform_apply(location=True, rotation=False, scale=False)" in fn_src
     assert "transform_apply(location=False, rotation=False, scale=True)" in fn_src
+
+
+def test_qa_suspende_por_desviacion_alta_o_relleno_color_excesivo(tmp_path: Path):
+    alb_p = tmp_path / "textures" / "casa_albedo.png"
+    alb_p.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.full((64, 64, 3), (150, 130, 110), dtype=np.uint8), mode="RGB").save(alb_p)
+
+    rng = np.random.default_rng(11)
+    xy = rng.normal(0.0, 0.12, size=(64, 64, 2)).astype(np.float32)
+    z = np.sqrt(np.clip(1.0 - np.sum(xy**2, axis=-1, keepdims=True), 0.1, 1.0))
+    vecs = np.concatenate([xy, z], axis=-1)
+    norm_u8 = np.clip(np.round((vecs * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+    norm_p = tmp_path / "textures" / "casa_normal.png"
+    Image.fromarray(norm_u8, mode="RGB").save(norm_p)
+
+    base_report = {
+        "stem": "casa",
+        "highpoly": {"tris": 700_000},
+        "lowpoly": {"tris": 11_968},
+        "uv_channels": ["UVMap"],
+        "surface_deviation": {"mean_pct_diag": 0.05, "p99_pct_diag": 0.20, "high_to_low_p99_pct_diag": 0.86},
+        "albedo_inpaint": {"filled_pixels": 2969, "filled_pct": 0.0708, "iterations": 8},
+        "textures": {"albedo": str(alb_p), "normal": str(norm_p)},
+        "exports": {"fbx_lod0": "casa_LOD0.fbx", "lods": [{"lod": 1, "tris": 5980}], "collider_fbx": None},
+    }
+
+    # Caso sano (como la torre): p99=0.86 % y relleno=0.07 % -> aprueba con 100
+    qa_ok = evaluate_asset_quality(base_report, target_faces=12_000, expect_uv2=False, expect_collider=False)
+    assert qa_ok["score"] == 100
+    assert qa_ok["passed"] is True
+
+    # Caso 1: desviacion High->Low p99 > 1.0 % -> suspende (< 60) con aviso
+    rep_p99 = {
+        **base_report,
+        "surface_deviation": {"mean_pct_diag": 0.05, "p99_pct_diag": 0.20, "high_to_low_p99_pct_diag": 1.60},
+    }
+    qa_p99 = evaluate_asset_quality(rep_p99, target_faces=12_000, expect_uv2=False, expect_collider=False)
+    assert qa_p99["score"] < 60
+    assert qa_p99["passed"] is False
+    assert any("High->Low p99" in w for w in qa_p99["warnings"])
+
+    # Caso 2: relleno de color > 2.0 % -> suspende (< 60) con aviso
+    rep_fill = {
+        **base_report,
+        "albedo_inpaint": {"filled_pixels": 608000, "filled_pct": 14.5, "iterations": 40},
+    }
+    qa_fill = evaluate_asset_quality(rep_fill, target_faces=12_000, expect_uv2=False, expect_collider=False)
+    assert qa_fill["score"] < 60
+    assert qa_fill["passed"] is False
+    assert any("Relleno de color excesivo" in w for w in qa_fill["warnings"])

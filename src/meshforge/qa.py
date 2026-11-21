@@ -38,6 +38,7 @@ def evaluate_asset_quality(
 ) -> dict:
     """Calcula puntuacion objetiva 0-100, grado (S/A/B/C/F) y alertas tecnicas."""
     score = 100.0
+    critical_fail = False
     warnings: list[str] = []
     checks: dict[str, object] = {}
 
@@ -70,9 +71,24 @@ def evaluate_asset_quality(
         if "high_to_low_p99_pct_diag" in dev:
             perdido_p99 = float(dev["high_to_low_p99_pct_diag"])
             checks["surface_lost_p99_pct"] = perdido_p99
-            if perdido_p99 > 1.8:
-                score -= min(15.0, (perdido_p99 - 1.8) * 10.0)
-                warnings.append(f"El Low-Poly ha perdido partes del original (p99={perdido_p99:.2f}% de diagonal).")
+            if perdido_p99 > 1.0:
+                critical_fail = True
+                score -= min(45.0, 25.0 + (perdido_p99 - 1.0) * 20.0)
+                warnings.append(
+                    f"El Low-Poly ha perdido partes del original (High->Low p99={perdido_p99:.2f}% > 1.0% de diagonal)."
+                )
+
+    # 2.5. Relleno de pixeles sin impacto en el color (Albedo inpaint): > 2 % delata agujeros o desgarros.
+    albedo_inpaint = report.get("albedo_inpaint")
+    if isinstance(albedo_inpaint, dict) and "filled_pct" in albedo_inpaint:
+        filled_pct = float(albedo_inpaint.get("filled_pct", 0.0))
+        checks["albedo_inpaint_filled_pct"] = filled_pct
+        if filled_pct > 2.0:
+            critical_fail = True
+            score -= min(45.0, 25.0 + (filled_pct - 2.0) * 2.5)
+            warnings.append(
+                f"Relleno de color excesivo ({filled_pct:.2f}% de pixeles sin impacto > 2.0%): posible malla rota o agujereada."
+            )
 
     # 3. Cobertura util del atlas UV
     albedo_p = report.get("textures", {}).get("albedo")
@@ -103,12 +119,14 @@ def evaluate_asset_quality(
         score -= 5.0
         warnings.append("No se genero colisionador ligero (_collider.fbx).")
 
+    if critical_fail:
+        score = min(score, 55.0)
     final_score = max(0, min(100, int(round(score))))
     grade = "S" if final_score >= 95 else "A" if final_score >= 85 else "B" if final_score >= 72 else "C" if final_score >= 55 else "F"
     return {
         "score": final_score,
         "grade": grade,
-        "passed": final_score >= 80,
+        "passed": (not critical_fail) and final_score >= 80,
         "warnings": warnings,
         "checks": checks,
     }

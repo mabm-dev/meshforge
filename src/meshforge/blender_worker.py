@@ -175,6 +175,7 @@ def normalize_transform(obj: bpy.types.Object, target_height_m: float | None = N
         "diagonal_m": round(diag, 4),
         "scale_applied": round(scale_factor, 4),
         "pivot_ground_z": 0.0,
+        "rotation_euler": [round(float(a), 6) for a in obj.rotation_euler],
     }
 
 
@@ -209,6 +210,7 @@ def clean_mesh_geometry(obj: bpy.types.Object, merge_dist: float = 0.0001) -> No
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.to_mesh(obj.data)
     bm.free()
+    obj.data.validate(verbose=False)
     obj.data.update()
 
 
@@ -344,7 +346,7 @@ def build_lowpoly(
     retopo_mode: str,
     planar_angle_deg: float,
     diag: float,
-) -> tuple[bpy.types.Object, list[dict]]:
+) -> tuple[bpy.types.Object, list[dict], bpy.types.Object]:
     low_obj = duplicate_object(high_obj, "LowPoly")
     low_obj.data.materials.clear()
     stage_log: list[dict] = []
@@ -364,6 +366,9 @@ def build_lowpoly(
         v, p, t = mesh_poly_tri_counts(low_obj)
         log(f"Eliminadas {removed:,} caras de cascaras internas/esquirlas -> {t:,} tris")
         stage_log.append({"stage": "prune_enclosed_shells", "removed_faces": removed, "verts": v, "polys": p, "tris": t})
+
+    # Guardamos una copia de la malla intermedia (~80k-150k tris) como base alternativa para LODs.
+    base_alta_obj = duplicate_object(low_obj, "BaseAlta_LOD")
 
     if retopo_mode == "quad_remesh":
         bpy.ops.object.select_all(action="DESELECT")
@@ -416,7 +421,7 @@ def build_lowpoly(
     v, p, t = mesh_poly_tri_counts(low_obj)
     stage_log.append({"stage": "final_lowpoly", "verts": v, "polys": p, "tris": t})
     log(f"Low-Poly final: {v:,} verts / {t:,} tris")
-    return low_obj, stage_log
+    return low_obj, stage_log, base_alta_obj
 
 
 def rehacer_base_con_voxel(
@@ -425,7 +430,7 @@ def rehacer_base_con_voxel(
     diag: float,
     stage_log: list[dict],
     fraccion_diag: float = VOXEL_FRACCION_DIAG,
-) -> bpy.types.Object:
+) -> tuple[bpy.types.Object, bpy.types.Object]:
     """Low-Poly a partir de un voxel remesh del High-Poly: cerrado y sin aristas con 3+ caras, asi el QEM si reduce."""
     low = duplicate_object(high_obj, "LowPoly_voxel")
     low.data.materials.clear()
@@ -440,6 +445,10 @@ def rehacer_base_con_voxel(
     bpy.ops.object.voxel_remesh()
     v, p, t = mesh_poly_tri_counts(low)
     stage_log.append({"stage": "voxel_remesh", "voxel_mm": round(voxel * 1000, 2), "verts": v, "polys": p, "tris": t})
+    mid_target = min(120_000, max(target_faces * 5, 80_000))
+    if t > mid_target:
+        run_qem_stages(low, mid_target, stage_log, "qem_voxel_pre")
+    base_voxel = duplicate_object(low, "BaseAlta_Voxel")
     run_qem_stages(low, target_faces, stage_log, "qem_voxel")
     clean_mesh_geometry(low, merge_dist=0.00004)
     bpy.ops.object.select_all(action="DESELECT")
@@ -449,7 +458,7 @@ def rehacer_base_con_voxel(
     v, p, t = mesh_poly_tri_counts(low)
     stage_log.append({"stage": "final_lowpoly_voxel", "verts": v, "polys": p, "tris": t})
     log(f"Low-Poly desde voxel: {v:,} verts / {t:,} tris")
-    return low
+    return low, base_voxel
 
 
 def measure_surface_deviation(high_obj: bpy.types.Object, low_obj: bpy.types.Object, diag: float) -> dict:
@@ -884,24 +893,130 @@ def bake_pass(
     bake.use_cage = False
     bake.cage_extrusion = extrusion
     bake.max_ray_distance = max_ray
-    bake.margin = 10
-    try:
-        bake.margin_type = "EXTEND"
-    except Exception:
-        pass
-    bake.use_clear = True
-
     if bake_type == "NORMAL":
+        # Margen corto con ADJACENT_FACES para no mezclar normales entre islas UV vecinas.
+        bake.margin = 4
+        try:
+            bake.margin_type = "ADJACENT_FACES"
+        except Exception:
+            try:
+                bake.margin_type = "EXTEND"
+            except Exception:
+                pass
+        # Fondo neutro (0.5, 0.5, 1.0) para que las zonas fuera de islas UV sean vector (0, 0, +1) y no negro (-1, -1, -1).
+        w, h = img.size
+        neutral = np.empty((h, w, 4), dtype=np.float32)
+        neutral[:, :, 0] = 0.5
+        neutral[:, :, 1] = 0.5
+        neutral[:, :, 2] = 1.0
+        neutral[:, :, 3] = 1.0
+        img.pixels.foreach_set(neutral.ravel())
+        img.update()
+        bake.use_clear = False
         bake.normal_space = "TANGENT"
         bake.normal_r = "POS_X"
         bake.normal_g = "NEG_Y" if normal_space == "directx" else "POS_Y"
         bake.normal_b = "POS_Z"
+    else:
+        bake.margin = max(16, int(img.size[0] // 64))
+        try:
+            bake.margin_type = "EXTEND"
+        except Exception:
+            pass
+        bake.use_clear = True
+
+    prev_samples = scene.cycles.samples
+    if bake_type == "NORMAL":
+        # 1 sample evita que Cycles promedie vectores normales de caras distintas en aristas (lo que acorta su longitud < 1).
+        scene.cycles.samples = 1
 
     bpy.ops.object.select_all(action="DESELECT")
     high_obj.select_set(True)
     low_obj.select_set(True)
     bpy.context.view_layer.objects.active = low_obj
-    bpy.ops.object.bake(type=bake_type)
+    try:
+        bpy.ops.object.bake(type=bake_type)
+    finally:
+        scene.cycles.samples = prev_samples
+
+
+def inpaint_unhit_albedo_inplace(albedo_img: bpy.types.Image, threshold: float = 0.012, max_iters: int = 128) -> dict:
+    """Rellena pixeles sin impacto (negro puro en Albedo) propagando el color valido mas cercano.
+
+    No altera ningun pixel con color valido y registra exactamente cuantos pixeles se han rellenado.
+    """
+    w, h = albedo_img.size
+    rgba = np.array(albedo_img.pixels[:], dtype=np.float32).reshape((h, w, 4))
+    rgb = rgba[:, :, :3].copy()
+    valid = rgb.max(axis=-1) >= threshold
+    unhit_initial = int((~valid).sum())
+    total_px = int(w * h)
+    if unhit_initial == 0 or not np.any(valid):
+        return {"filled_pixels": 0, "filled_pct": 0.0, "iterations": 0}
+
+    iters = 0
+    for it in range(1, max_iters + 1):
+        missing = ~valid
+        if not np.any(missing):
+            break
+        iters = it
+        v_pad = np.pad(valid, 1, mode="constant", constant_values=False)
+        c_pad = np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode="constant", constant_values=0.0)
+
+        acc_c = np.zeros_like(rgb)
+        acc_n = np.zeros((h, w), dtype=np.float32)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                ys = slice(1 + dy, 1 + dy + h)
+                xs = slice(1 + dx, 1 + dx + w)
+                m = v_pad[ys, xs]
+                acc_c += c_pad[ys, xs] * m[:, :, None]
+                acc_n += m
+
+        fill = missing & (acc_n > 0)
+        if not np.any(fill):
+            break
+        rgb[fill] = acc_c[fill] / acc_n[fill, None]
+        valid[fill] = True
+
+    filled = unhit_initial - int((~valid).sum())
+    rgba[:, :, :3] = np.clip(rgb, 0.0, 1.0)
+    albedo_img.pixels.foreach_set(rgba.ravel())
+    albedo_img.update()
+    stats = {
+        "filled_pixels": int(filled),
+        "filled_pct": round(100.0 * filled / max(1, total_px), 4),
+        "iterations": int(iters),
+    }
+    log(f"Albedo inpaint: rellenados {stats['filled_pixels']:,} pixeles sin impacto ({stats['filled_pct']}%) en {iters} pasos")
+    return stats
+
+
+def measure_normal_image_stats(normal_img: bpy.types.Image) -> dict:
+    """Mide estadisticas crudas del Normal Map recien horneado sin modificar ningun pixel."""
+    w, h = normal_img.size
+    rgba = np.array(normal_img.pixels[:], dtype=np.float32).reshape((h, w, 4))
+    raw = rgba[:, :, :3] * 2.0 - 1.0
+    raw_len = np.linalg.norm(raw, axis=-1)
+
+    raw_pos_z = float(100.0 * (raw[:, :, 2] > 0.05).mean())
+    raw_unit = float(100.0 * ((raw_len >= 0.85) & (raw_len <= 1.15)).mean())
+    unhit = (raw_len < 0.25) | (raw_len > 1.45)
+    flipped = (~unhit) & (raw[:, :, 2] <= 0.05)
+
+    stats = {
+        "raw_positive_z_pct": round(raw_pos_z, 2),
+        "raw_unit_valid_pct": round(raw_unit, 2),
+        "unhit_pct": round(float(100.0 * unhit.mean()), 2),
+        "flipped_pct": round(float(100.0 * flipped.mean()), 2),
+    }
+    log(
+        f"Normal Map (crudo): Z+={stats['raw_positive_z_pct']}% | unit={stats['raw_unit_valid_pct']}% | "
+        f"sin impacto={stats['unhit_pct']}% | invertidos={stats['flipped_pct']}%"
+    )
+    return stats
 
 
 def blend_ao_into_orm_image(orm_img: bpy.types.Image, ao_img: bpy.types.Image, geo_weight: float = 0.55) -> None:
@@ -1087,15 +1202,104 @@ def render_side_by_side_preview(high_obj: bpy.types.Object, low_obj: bpy.types.O
     return out_path
 
 
+def render_lod_preview(
+    obj: bpy.types.Object,
+    out_path: Path,
+    ref_width: float,
+    ref_height: float,
+) -> Path:
+    """Renderiza una vista con textura de un solo nivel de detalle ocultando el resto de mallas."""
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 16
+    scene.cycles.use_denoising = True
+    scene.render.resolution_x = 768
+    scene.render.resolution_y = 768
+    scene.render.filepath = str(out_path)
+    scene.render.image_settings.file_format = "PNG"
+
+    prev_hide = {}
+    for o in bpy.data.objects:
+        if o.type == "MESH":
+            prev_hide[o.name] = o.hide_render
+            o.hide_render = (o != obj)
+
+    world = scene.world or bpy.data.worlds.new("PreviewWorld")
+    world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs["Color"].default_value = (0.08, 0.09, 0.11, 1.0)
+        bg.inputs["Strength"].default_value = 0.85
+    scene.world = world
+
+    width = max(ref_width, 0.2)
+    height = max(ref_height, 0.2)
+    cam_data = bpy.data.cameras.new("LodPreviewCam")
+    cam_data.lens = 45
+    cam_obj = bpy.data.objects.new("LodPreviewCam", cam_data)
+    bpy.context.collection.objects.link(cam_obj)
+    dist = max(width * 2.4, height * 2.2)
+    cam_obj.location = Vector((width * 0.65, -dist, height * 0.65))
+    target = Vector((0.0, 0.0, height * 0.50))
+    direction = (target - cam_obj.location).normalized()
+    cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+    scene.camera = cam_obj
+
+    sun_data = bpy.data.lights.new("LodKeySun", type="SUN")
+    sun_data.energy = 3.2
+    sun_obj = bpy.data.objects.new("LodKeySun", sun_data)
+    bpy.context.collection.objects.link(sun_obj)
+    sun_obj.rotation_euler = (math.radians(52), math.radians(15), math.radians(-35))
+
+    bpy.ops.render.render(write_still=True)
+
+    for name, hidden in prev_hide.items():
+        if name in bpy.data.objects:
+            bpy.data.objects[name].hide_render = hidden
+    bpy.data.objects.remove(cam_obj, do_unlink=True)
+    bpy.data.objects.remove(sun_obj, do_unlink=True)
+    return out_path
+
+
+def _transferir_uv_y_material(src_obj: bpy.types.Object, dst_obj: bpy.types.Object) -> None:
+    """Transfiere el mapa UV principal y el material de LOD0 a un LOD generado desde la malla alta."""
+    uv_name = src_obj.data.uv_layers[0].name if src_obj.data.uv_layers else "UVMap"
+    while dst_obj.data.uv_layers:
+        dst_obj.data.uv_layers.remove(dst_obj.data.uv_layers[0])
+    dst_obj.data.uv_layers.new(name=uv_name)
+
+    dt = dst_obj.modifiers.new(name="TransferUV", type="DATA_TRANSFER")
+    dt.object = src_obj
+    dt.use_loop_data = True
+    dt.data_types_loops = {"UV"}
+    dt.loop_mapping = "POLYINTERP_NEAREST"
+    dt.layers_uv_select_src = uv_name
+    dt.layers_uv_select_dst = uv_name
+    apply_modifier(dst_obj, dt)
+
+    dst_obj.data.materials.clear()
+    for mat in src_obj.data.materials:
+        dst_obj.data.materials.append(mat)
+
+
 def export_assets(
     low_obj: bpy.types.Object,
     out_dir: Path,
     stem: str,
     lod_ratios: list[float],
     glb_image_format: str = "WEBP",
+    *,
+    diag: float = 1.0,
+    cfg: dict | None = None,
+    bvh_alto: BVHTree | None = None,
+    muestra_alto: np.ndarray | None = None,
+    base_alta_obj: bpy.types.Object | None = None,
+    generate_collider: bool = True,
+    lod0_desviacion: dict | None = None,
 ) -> dict:
-    log(f"Exportando GLB ({glb_image_format}) + FBX (Unity) + LODs + Collider...")
+    log(f"Exportando GLB ({glb_image_format}) + FBX (Unity) + LODs{' + Collider' if generate_collider else ''}...")
     exports = {}
+    cfg = cfg or {}
 
     def select_only(obj: bpy.types.Object):
         bpy.ops.object.select_all(action="DESELECT")
@@ -1132,40 +1336,174 @@ def export_assets(
         embed_textures=False,
     )
     exports["fbx_lod0"] = str(fbx_path)
+    render_lods = bool(cfg.get("render_preview", True))
+    ref_w = max(low_obj.dimensions.x, low_obj.dimensions.y, 0.2)
+    ref_h = max(low_obj.dimensions.z, 0.2)
+    if render_lods:
+        lod0_png = out_dir / f"{stem}_LOD0_preview.png"
+        render_lod_preview(low_obj, lod0_png, ref_w, ref_h)
+        exports["preview_lod0_png"] = str(lod0_png)
 
     lod_stats = []
+    lod_descartados = []
     _, _, tris_lod0 = mesh_poly_tri_counts(low_obj)
+    tris_anterior = tris_lod0
+    presupuesto = _cargar_presupuesto() if (bvh_alto is not None and muestra_alto is not None) else None
+
     for idx, ratio in enumerate(lod_ratios):
         if idx == 0 or ratio >= 0.99:
             continue
-        lod_obj = duplicate_object(low_obj, f"{stem}_LOD{idx}")
-        mod = lod_obj.modifiers.new(name=f"LOD{idx}", type="DECIMATE")
-        mod.decimate_type = "COLLAPSE"
-        # Nunca por debajo de MIN_TRIS_LOD: con el presupuesto automatico el LOD0 ya puede ser pequeno.
-        mod.ratio = max(ratio, min(0.95, MIN_TRIS_LOD / float(max(1, tris_lod0))))
-        mod.use_collapse_triangulate = True
-        apply_modifier(lod_obj, mod)
-        select_only(lod_obj)
-        lod_fbx = out_dir / f"{stem}_unity_LOD{idx}.fbx"
-        bpy.ops.export_scene.fbx(
-            filepath=str(lod_fbx),
-            use_selection=True,
-            axis_forward="-Z",
-            axis_up="Y",
-            apply_scale_options="FBX_SCALE_ALL",
-            bake_space_transform=True,
-            path_mode="RELATIVE",
-            embed_textures=False,
-        )
-        v, p, t = mesh_poly_tri_counts(lod_obj)
-        lod_stats.append({"lod": idx, "ratio": ratio, "verts": v, "tris": t, "fbx": str(lod_fbx)})
-        bpy.data.objects.remove(lod_obj, do_unlink=True)
+
+        objetivo_inicial = max(MIN_TRIS_LOD, int(round(tris_lod0 * float(ratio))))
+
+        if presupuesto is not None and hasattr(presupuesto, "buscar_lod"):
+            base_media, base_p99 = (0.0, 0.0)
+            if lod0_desviacion is not None:
+                base_media, base_p99 = presupuesto.peor_desviacion(lod0_desviacion)
+            tol = presupuesto.tolerancia_lod_por_defecto(
+                idx, cfg, base_media_pct=base_media, base_p99_pct=base_p99
+            )
+            estado = {"candidato": None, "elegido": None}
+
+            def _decimar_y_medir(fuente: bpy.types.Object, objetivo: int, transferir_uv: bool) -> tuple[int, dict]:
+                cand = duplicate_object(fuente, f"{stem}_LOD{idx}_cand")
+                _, _, tris_src = mesh_poly_tri_counts(cand)
+                if tris_src > objetivo:
+                    if transferir_uv and tris_src > objetivo * 4:
+                        run_qem_stages(cand, objetivo, [], f"lod{idx}_alta")
+                    else:
+                        mod = cand.modifiers.new(name=f"LOD{idx}", type="DECIMATE")
+                        mod.decimate_type = "COLLAPSE"
+                        mod.ratio = max(0.01, min(0.99, objetivo / float(max(1, tris_src))))
+                        mod.use_collapse_triangulate = True
+                        apply_modifier(cand, mod)
+                clean_mesh_geometry(cand, merge_dist=0.00004)
+                select_only(cand)
+                bpy.ops.object.shade_smooth()
+                if transferir_uv:
+                    _transferir_uv_y_material(low_obj, cand)
+                estado["candidato"] = cand
+                _, _, tris_cand = mesh_poly_tri_counts(cand)
+                desv = medir_desviacion_dos_lados(cand, diag, bvh_alto, muestra_alto)
+                return tris_cand, desv
+
+            def probar_lod0(objetivo: int):
+                return _decimar_y_medir(low_obj, objetivo, transferir_uv=False)
+
+            probar_base_alta = None
+            if base_alta_obj is not None:
+                def probar_base_alta(objetivo: int):
+                    return _decimar_y_medir(base_alta_obj, objetivo, transferir_uv=True)
+
+            def resolver(aceptado: bool, origen: str = "lod0"):
+                cand = estado["candidato"]
+                estado["candidato"] = None
+                if cand is None:
+                    return
+                if aceptado:
+                    if estado["elegido"] is not None:
+                        bpy.data.objects.remove(estado["elegido"], do_unlink=True)
+                    cand.name = f"{stem}_LOD{idx}"
+                    estado["elegido"] = cand
+                else:
+                    bpy.data.objects.remove(cand, do_unlink=True)
+
+            info_lod = presupuesto.buscar_lod(
+                objetivo_inicial=objetivo_inicial,
+                tris_anterior=tris_anterior,
+                probar=probar_lod0,
+                resolver=resolver,
+                tol=tol,
+                probar_alternativa=probar_base_alta,
+            )
+
+            lod_obj = estado["elegido"]
+            if not info_lod.get("aceptado") or lod_obj is None:
+                if lod_obj is not None:
+                    bpy.data.objects.remove(lod_obj, do_unlink=True)
+                motivo = info_lod.get("motivo") or "sin_candidato_valido"
+                log(f"LOD{idx} descartado ({motivo}): no se genera para no romper la silueta.")
+                lod_descartados.append({
+                    "lod": idx,
+                    "ratio": ratio,
+                    "objetivo_inicial": objetivo_inicial,
+                    "motivo": motivo,
+                    "intentos": info_lod.get("intentos", []),
+                })
+                continue
+
+            select_only(lod_obj)
+            lod_fbx = out_dir / f"{stem}_unity_LOD{idx}.fbx"
+            bpy.ops.export_scene.fbx(
+                filepath=str(lod_fbx),
+                use_selection=True,
+                axis_forward="-Z",
+                axis_up="Y",
+                apply_scale_options="FBX_SCALE_ALL",
+                bake_space_transform=True,
+                path_mode="RELATIVE",
+                embed_textures=False,
+            )
+            v, p, t = mesh_poly_tri_counts(lod_obj)
+            lod_preview_path = None
+            if render_lods:
+                lod_png = out_dir / f"{stem}_LOD{idx}_preview.png"
+                render_lod_preview(lod_obj, lod_png, ref_w, ref_h)
+                lod_preview_path = str(lod_png)
+            log(
+                f"LOD{idx} aceptado ({info_lod.get('origen')}): {t:,} tris | "
+                f"peor media={info_lod.get('peor_media_pct')}% p99={info_lod.get('peor_p99_pct')}% diag"
+            )
+            lod_stats.append({
+                "lod": idx,
+                "ratio": ratio,
+                "verts": v,
+                "tris": t,
+                "origen": info_lod.get("origen"),
+                "peor_media_pct": info_lod.get("peor_media_pct"),
+                "peor_p99_pct": info_lod.get("peor_p99_pct"),
+                "desviacion": info_lod.get("desviacion"),
+                "intentos": info_lod.get("intentos", []),
+                "fbx": str(lod_fbx),
+                "preview_png": lod_preview_path,
+            })
+            tris_anterior = t
+            bpy.data.objects.remove(lod_obj, do_unlink=True)
+        else:
+            lod_obj = duplicate_object(low_obj, f"{stem}_LOD{idx}")
+            mod = lod_obj.modifiers.new(name=f"LOD{idx}", type="DECIMATE")
+            mod.decimate_type = "COLLAPSE"
+            mod.ratio = max(ratio, min(0.95, MIN_TRIS_LOD / float(max(1, tris_lod0))))
+            mod.use_collapse_triangulate = True
+            apply_modifier(lod_obj, mod)
+            select_only(lod_obj)
+            lod_fbx = out_dir / f"{stem}_unity_LOD{idx}.fbx"
+            bpy.ops.export_scene.fbx(
+                filepath=str(lod_fbx),
+                use_selection=True,
+                axis_forward="-Z",
+                axis_up="Y",
+                apply_scale_options="FBX_SCALE_ALL",
+                bake_space_transform=True,
+                path_mode="RELATIVE",
+                embed_textures=False,
+            )
+            v, p, t = mesh_poly_tri_counts(lod_obj)
+            lod_stats.append({"lod": idx, "ratio": ratio, "verts": v, "tris": t, "origen": "lod0", "fbx": str(lod_fbx)})
+            tris_anterior = t
+            bpy.data.objects.remove(lod_obj, do_unlink=True)
 
     exports["lods"] = lod_stats
+    if lod_descartados:
+        exports["lods_descartados"] = lod_descartados
 
-    col_info = export_lightweight_collider(low_obj, out_dir, stem)
-    exports["collider_fbx"] = col_info["path"]
-    exports["collider_stats"] = {"verts": col_info["verts"], "tris": col_info["tris"]}
+    if generate_collider:
+        col_info = export_lightweight_collider(low_obj, out_dir, stem)
+        exports["collider_fbx"] = col_info["path"]
+        exports["collider_stats"] = {"verts": col_info["verts"], "tris": col_info["tris"]}
+    else:
+        exports["collider_fbx"] = None
+        exports["collider_stats"] = None
     return exports
 
 
@@ -1185,7 +1523,7 @@ def main() -> None:
     norm_info = normalize_transform(high_obj, cfg.get("target_height_m"))
     diag = max(norm_info["diagonal_m"], 0.1)
 
-    low_obj, stage_log = build_lowpoly(
+    low_obj, stage_log, base_alta_obj = build_lowpoly(
         high_obj=high_obj,
         target_faces=int(cfg["target_faces"]),
         retopo_mode=cfg["retopo_mode"],
@@ -1200,16 +1538,19 @@ def main() -> None:
         log(f"El QEM se ha quedado en {tris_qem:,} tris (objetivo {objetivo:,}): malla rota, se rehace la base con voxel remesh.")
         t_voxel = time.perf_counter()
         fraccion = float(cfg.get("voxel_fraccion_diag", VOXEL_FRACCION_DIAG))
-        voxel_obj = rehacer_base_con_voxel(high_obj, objetivo, diag, stage_log, fraccion)
+        voxel_obj, base_voxel = rehacer_base_con_voxel(high_obj, objetivo, diag, stage_log, fraccion)
         _, _, tris_voxel = mesh_poly_tri_counts(voxel_obj)
         if tris_voxel < tris_qem:
             bpy.data.objects.remove(low_obj, do_unlink=True)
+            bpy.data.objects.remove(base_alta_obj, do_unlink=True)
             voxel_obj.name = "LowPoly"
             low_obj = voxel_obj
+            base_alta_obj = base_voxel
             base_info = {"metodo": "voxel", "voxel_mm": round(max(diag * fraccion, 0.0001) * 1000, 2),
                          "tris_qem_atascado": tris_qem, "segundos": round(time.perf_counter() - t_voxel, 1)}
         else:
             bpy.data.objects.remove(voxel_obj, do_unlink=True)
+            bpy.data.objects.remove(base_voxel, do_unlink=True)
             base_info = {"metodo": "qem", "voxel_descartado": True, "tris_voxel": tris_voxel}
 
     presupuesto_info = None
@@ -1219,11 +1560,12 @@ def main() -> None:
             _, _, tris_final = mesh_poly_tri_counts(low_obj)
             stage_log.append({"stage": "presupuesto_auto", "tris": tris_final})
 
+    bvh_alto = BVHTree.FromObject(high_obj, bpy.context.evaluated_depsgraph_get())
+    muestra_alto = _coordenadas(high_obj, 12000)
+
     surface_dev = measure_surface_deviation(high_obj, low_obj, diag)
     # Tambien en la otra direccion (High -> Low): lo que se ha perdido, que la medida de un solo lado no ve.
-    dos_lados = medir_desviacion_dos_lados(
-        low_obj, diag, BVHTree.FromObject(high_obj, bpy.context.evaluated_depsgraph_get()), _coordenadas(high_obj, 12000)
-    )
+    dos_lados = medir_desviacion_dos_lados(low_obj, diag, bvh_alto, muestra_alto)
     surface_dev["high_to_low_mean_pct_diag"] = dos_lados["alto_a_bajo"]["mean_pct_diag"]
     surface_dev["high_to_low_p99_pct_diag"] = dos_lados["alto_a_bajo"]["p99_pct_diag"]
     surface_dev["high_to_low_max_pct_diag"] = dos_lados["alto_a_bajo"]["max_pct_diag"]
@@ -1246,8 +1588,13 @@ def main() -> None:
 
     tex_size = int(cfg["texture_size"])
     normal_space = cfg.get("normal_space", "opengl")
-    extrusion = diag * float(cfg.get("extrusion_ratio", 0.006))
-    max_ray = diag * float(cfg.get("max_ray_ratio", 0.025))
+    # Jaula ajustada a Low->High p99 (~6 mm en edificios): evita huecos en almenas sin atravesar paredes opuestas.
+    low_to_high_p99_m = float(surface_dev.get("p99_mm", 0.0)) / 1000.0
+    extrusion_base = diag * float(cfg.get("extrusion_ratio", 0.005))
+    extrusion = min(diag * 0.012, max(extrusion_base, low_to_high_p99_m * 1.25))
+    max_ray_base = diag * float(cfg.get("max_ray_ratio", 0.020))
+    max_ray = min(diag * 0.04, max(max_ray_base, extrusion * 3.0))
+    log(f"Jaula de horneado: extrusion={extrusion * 1000:.2f} mm | max_ray={max_ray * 1000:.2f} mm")
 
     _, bake_tex_node = setup_bake_target_material(low_obj)
 
@@ -1255,6 +1602,7 @@ def main() -> None:
     saved = override_highpoly_universal(high_obj, "base_color")
     bake_pass(high_obj, low_obj, bake_tex_node, img_albedo, "EMIT", extrusion, max_ray)
     restore_highpoly_materials(saved)
+    albedo_inpaint = inpaint_unhit_albedo_inplace(img_albedo)
     albedo_path = tex_dir / f"{stem}_albedo.png"
     save_image_png(img_albedo, albedo_path)
 
@@ -1265,12 +1613,13 @@ def main() -> None:
 
     img_normal = make_image("Bake_Normal", tex_size, "Non-Color")
     bake_pass(high_obj, low_obj, bake_tex_node, img_normal, "NORMAL", extrusion, max_ray, normal_space)
+    normal_diag = measure_normal_image_stats(img_normal)
     normal_path = tex_dir / f"{stem}_normal.png"
     save_image_png(img_normal, normal_path)
 
     ao_path = tex_dir / f"{stem}_ao_geo.png"
     if cfg.get("bake_geo_ao", True):
-        img_ao = make_image("Bake_AO", max(512, tex_size // 4), "Non-Color")
+        img_ao = make_image("Bake_AO", min(tex_size, 1024), "Non-Color")
         bake_pass(high_obj, low_obj, bake_tex_node, img_ao, "AO", extrusion, max_ray)
         save_image_png(img_ao, ao_path)
         # Fusionar AO geometrico en el ORM ANTES de guardar ORM y exportar GLB
@@ -1286,7 +1635,16 @@ def main() -> None:
         stem,
         cfg.get("generate_lods", [1.0, 0.45, 0.18]),
         glb_image_format=cfg.get("glb_image_format", "WEBP"),
+        diag=diag,
+        cfg=cfg,
+        bvh_alto=bvh_alto,
+        muestra_alto=muestra_alto,
+        base_alta_obj=base_alta_obj,
+        generate_collider=bool(cfg.get("generate_collider", True)),
+        lod0_desviacion=dos_lados,
     )
+    if base_alta_obj is not None:
+        bpy.data.objects.remove(base_alta_obj, do_unlink=True)
 
     preview_path = out_dir / f"{stem}_preview_compare.png"
     if cfg.get("render_preview", True):
@@ -1305,6 +1663,8 @@ def main() -> None:
         "uv_channels": uv_channels,
         "normalization": norm_info,
         "surface_deviation": surface_dev,
+        "normal_map_diag": normal_diag,
+        "albedo_inpaint": albedo_inpaint,
         "presupuesto": presupuesto_info or {"modo": "fijo"},
         "base": base_info,
         "highpoly": {"verts": hp_verts, "polys": hp_polys, "tris": hp_tris},

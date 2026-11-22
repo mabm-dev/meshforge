@@ -8,7 +8,7 @@ class AssetPreset:
     name: str
     description: str
     target_faces: int
-    retopo_mode: str  # "staged_qem" | "planar_qem" | "quad_remesh"
+    retopo_mode: str  # "staged_qem" | "planar_qem" | "quad_remesh" | "meshopt_edificio" (edificio_40k.py)
     planar_angle_deg: float
     texture_size: int
     normal_space: str  # "opengl" (Unity/Godot) | "directx" (Unreal)
@@ -20,6 +20,22 @@ class AssetPreset:
 
 
 PRESETS: dict[str, AssetPreset] = {
+    # 23 nov 2026: el metodo de edificios que Miguel vio en el juego. No pasa por el QEM ni por los LOD de
+    # blender_worker: lo hace edificio_40k.py (TRELLIS 700k -> intermedia 100k con UV propias -> meshoptimizer 40k).
+    "fulgor_edificio_40k": AssetPreset(
+        name="fulgor_edificio_40k",
+        description="Edificio de Fulgor desde un sprite: TRELLIS 700k, intermedia 100k horneada y meshoptimizer a 40k (4K, puerta elegida a -Y).",
+        target_faces=40_000,
+        retopo_mode="meshopt_edificio",
+        planar_angle_deg=0.0,
+        texture_size=4096,
+        normal_space="opengl",
+        pack_unity_mask=False,
+        generate_lods=(1.0,),
+        presupuesto_defecto="fijo",
+        create_lightmap_uv2=False,
+        generate_collider=False,
+    ),
     "fulgor_edificio": AssetPreset(
         name="fulgor_edificio",
         description="Edificios de Fulgor Medieval (hasta 12k tris auto, 2K PBR + AO gris aparte, solo LOD0/LOD1, sin collider ni UV2).",

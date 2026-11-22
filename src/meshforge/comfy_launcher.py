@@ -37,8 +37,43 @@ class TrellisF2Config:
     line_quadric_weight: float = 0.0
     feature_edge_quadric_weight: float = 0.0
     texture_resolution: int = 4096
+    texture_padding: int = 1  # UnwrapMesh (nodo 196)
+    normal_bake_resolution: int = 2048  # BakeNormalMapFromMesh (nodo 224)
+    ao_bake_resolution: int = 1024  # BakeAmbientOcclusion (nodo 233)
     diffusion_device: str = "gpu:1"
     seed: int = 56
+
+
+def config_edificio_40k(comfy_url: str = DEFAULT_COMFY_URL, seed: int = 56) -> TrellisF2Config:
+    """Generacion del preset `fulgor_edificio_40k` (metodo de edificios aprobado el 23 nov 2026).
+
+    Es el grafo "control" de `lanzar_hi3d.py` que dio la Vivienda sencilla: textura a 24 pasos y forma a 1536 a 20,
+    remallado 1024 `udf` + `qef` sin suavizado (el `solid` con 20 pasadas de la plantilla emborrona), DecimateMesh a
+    700.000 `midpoint` (por debajo el decimado de ComfyUI rompe la malla) y color desde los voxeles con `reference_mesh`
+    a 4096, relieve a 4096. Una sola GPU (perfil H3): sin `SelectModelDevice`.
+    """
+    return TrellisF2Config(
+        comfy_url=comfy_url,
+        model="trellis",
+        weights="int8_convrot",
+        target_resolution=1536,
+        structure_steps=28,
+        shape_steps=20,
+        upsample_steps=20,
+        texture_steps=24,
+        remesh_resolution=1024,
+        remesh_mode="udf",
+        remesh_qef=True,
+        remesh_smooth_iters=0,
+        highpoly_faces=700_000,
+        decimate_mode="midpoint",
+        texture_resolution=4096,
+        texture_padding=8,
+        normal_bake_resolution=4096,
+        ao_bake_resolution=2048,
+        diffusion_device="none",
+        seed=seed,
+    )
 
 
 def prune_workflow(workflow: dict) -> dict:
@@ -81,6 +116,11 @@ def build_trellis_workflow(
         flow["56"]["inputs"]["image"] = ["122", 0]
 
     flow["288"]["inputs"]["value"] = cfg.texture_resolution
+    flow["196"]["inputs"]["padding"] = cfg.texture_padding
+    flow["224"]["inputs"]["resolution"] = cfg.normal_bake_resolution
+    flow["233"]["inputs"]["resolution"] = cfg.ao_bake_resolution
+    # el color se hornea desde los voxeles sobre la malla de forma completa, no sobre la decimada
+    flow["147"]["inputs"]["reference_mesh"] = ["92", 0]
     remesh = flow["241"]["inputs"]
     for key in [k for k in remesh if k.startswith("sign_mode.")]:
         del remesh[key]

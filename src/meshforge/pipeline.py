@@ -156,11 +156,15 @@ def refine_asset(
     remote_config: RemoteTowerConfig | None = None,
     prefer_gpu: bool = True,
     presupuesto: str | None = None,
+    puerta: str | None = None,
 ) -> dict:
     """Ejecuta el pipeline completo High-Poly -> Game-Ready + post-proceso PBR + Quality Gate 0-100.
 
     presupuesto="auto": el objetivo del preset es el maximo y se baja mientras la silueta no cambie (presupuesto.py).
     Si es None, usa el modo por defecto del preset.
+
+    `fulgor_edificio_40k` va por otro camino (edificio_40k.py): admite una imagen de entrada (genera con TRELLIS),
+    se ejecuta en la torre (`runner="local"`) y sin `puerta` se para tras las cuatro vistas (fase "elegir_puerta").
     """
     if preset_name not in PRESETS:
         raise ValueError(f"Preset desconocido: {preset_name!r}. Opciones: {list(PRESETS)}")
@@ -168,6 +172,12 @@ def refine_asset(
         raise ValueError(f"Runner invalido: {runner!r}. Usa 'ssh' (torre) o 'local'.")
 
     preset = PRESETS[preset_name]
+    if preset.retopo_mode == "meshopt_edificio":
+        if runner != "local":
+            raise ValueError(f"{preset_name} se ejecuta en la torre: usa --runner local.")
+        from meshforge.edificio_40k import generar_edificio_40k
+
+        return generar_edificio_40k(input_path, output_dir, puerta=puerta, blender_path=blender_path)
     effective_presupuesto = presupuesto or preset.presupuesto_defecto
     if effective_presupuesto not in MODOS_PRESUPUESTO:
         raise ValueError(f"Presupuesto invalido: {effective_presupuesto!r}. Opciones: {list(MODOS_PRESUPUESTO)}")

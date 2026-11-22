@@ -64,6 +64,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_refine.add_argument("--keep-remote", action="store_true", help="No borrar la carpeta temporal en la torre al terminar.")
     p_refine.add_argument("--force-tower", action="store_true", help="Ignorar la comprobacion de GPU libre en la torre.")
     p_refine.add_argument("--cpu", action="store_true", help="Forzar Cycles en CPU en vez de GPU.")
+    p_refine.add_argument("--puerta", default=None,
+                          help="Solo fulgor_edificio_40k: vista con la puerta (--puerta=-Y, +X, +Y, -X). Sin ella se para en las vistas.")
+
+    p_edif = sub.add_parser(
+        "edificio",
+        help="Preset fulgor_edificio_40k: sprite -> TRELLIS 700k -> intermedia 100k -> meshoptimizer 40k (en la torre).",
+    )
+    p_edif.add_argument("entrada", nargs="?", default=None, help="Imagen del sprite (PNG/JPG/WEBP) o GLB alto de TRELLIS.")
+    p_edif.add_argument("-o", "--out", default=None, help="Carpeta de trabajo y salida (por defecto: output/<nombre>).")
+    p_edif.add_argument("--puerta", default=None,
+                        help="Vista en la que se ve la puerta: --puerta=-Y, +X, +Y o -X (o menosY, masX...). Sin ella se para tras las vistas.")
+    p_edif.add_argument("--continuar", default=None, metavar="CARPETA",
+                        help="Termina una carpeta que ya tiene las vistas (edificio_estado.json); exige --puerta.")
+    p_edif.add_argument("--nombre", default=None, help="Nombre de Fulgor (SM_<Nombre>.fbx). Por defecto sale del fichero.")
+    p_edif.add_argument("--comfy-url", default=DEFAULT_COMFY_URL)
+    p_edif.add_argument("--seed", type=int, default=56)
+    p_edif.add_argument("--blender", default=None)
+    p_edif.add_argument("--gltfpack", default=None, help="Ruta de gltfpack.exe (por defecto MESHFORGE_GLTFPACK o D:/IA/gltfpack/gltfpack.exe).")
+    p_edif.add_argument("--cpu", action="store_true", help="Hornear el relieve con Cycles en CPU.")
 
     p_batch = sub.add_parser("batch", help="Procesa una carpeta entera de archivos 3D con cache y galeria HTML.")
     p_batch.add_argument("input_dir", help="Carpeta con archivos .glb/.fbx/.obj.")
@@ -144,8 +163,30 @@ def main(argv: list[str] | None = None) -> int:
             remote_config=remote_cfg,
             prefer_gpu=not args.cpu,
             presupuesto=args.presupuesto,
+            puerta=args.puerta,
         )
         print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "edificio":
+        from meshforge.edificio_40k import MetodoEdificio40k, generar_edificio_40k, terminar_edificio
+
+        metodo = MetodoEdificio40k(prefer_gpu=not args.cpu)
+        if args.gltfpack:
+            metodo.gltfpack = args.gltfpack
+        if args.continuar:
+            if not args.puerta:
+                parser.error("--continuar necesita --puerta")
+            resultado = terminar_edificio(args.continuar, args.puerta, blender_path=args.blender, metodo=metodo)
+        else:
+            if not args.entrada:
+                parser.error("falta la imagen o el GLB de entrada (o --continuar CARPETA)")
+            out_dir = Path(args.out) if args.out else Path("output") / Path(args.entrada).stem
+            resultado = generar_edificio_40k(
+                args.entrada, out_dir, puerta=args.puerta, nombre=args.nombre, blender_path=args.blender,
+                comfy_url=args.comfy_url, seed=args.seed, metodo=metodo,
+            )
+        print(json.dumps(resultado, indent=2, ensure_ascii=False))
         return 0
 
     if args.command == "batch":

@@ -66,6 +66,37 @@ python -m http.server 8765 -d viewer
 
 ---
 
+## Edificios de Fulgor a 40.000 triángulos (`fulgor_edificio_40k`)
+
+El método de edificios que Miguel aprobó el 23-nov-2026 (vivienda sencilla vista en el juego). No usa el QEM ni los LOD de
+`blender_worker.py`: lo hacen `edificio_40k.py` y `blender_edificio_40k.py`, copiando la lógica de
+`Tools/Blender/edificio_trellis_a_fbx.py` (modo `juego`) y `Tools/Blender/reducir_meshopt.py` de Fulgor Medieval.
+
+1. **TRELLIS.2** en el ComfyUI de la torre, perfil H3 (`comfy_launcher.config_edificio_40k`): textura a 24 pasos, forma a 1536
+   a 20, remallado 1024 `udf` + `qef` sin suavizado, `DecimateMesh` 700.000 `midpoint`, color desde los vóxeles con
+   `reference_mesh` a 4096 y relieve a 4096.
+2. **Intermedia de 100.000** en Blender: remallado por vóxeles, suavizado 2, UV por agrupación de caras, color por rayos desde
+   2 cm fuera de la baja y relieve horneado desde la de 700.000 (Cycles en GPU).
+3. **meshoptimizer a 40.000** (`gltfpack -noq -kn -kv -si <ratio> -se 0.05`, en `D:\IA\gltfpack\gltfpack.exe` o
+   `MESHFORGE_GLTFPACK`) y Weighted Normal (keep_sharp, peso 50). Nada de Decimate de Blender ni presupuesto por silueta.
+4. **Salida**: `SM_<Nombre>.fbx` (-Z adelante, Y arriba, `FACE`), `T_<Nombre>_BaseColor.png`, `T_<Nombre>_Normal.png`,
+   `<Nombre>_game_ready.glb` (visor), `<Nombre>_preview_compare.png`, `<Nombre>_report.json` y `meshforge_manifest.json`.
+
+La puerta no se adivina. Sin `--puerta` se para tras renderizar las cuatro vistas (`vistas/alta_menosY.png`, `alta_masX.png`,
+`alta_masY.png`, `alta_menosX.png`) y deja `edificio_estado.json` con `"fase": "elegir_puerta"`; se termina con la vista en la
+que se ve la fachada, que acaba en −Y:
+
+```powershell
+python -m meshforge.cli edificio ed_vivienda_sencilla.png -o salida\vivienda
+python -m meshforge.cli edificio --continuar salida\vivienda --puerta=-Y
+# o de una vez, si ya se sabe:  ... edificio ed_vivienda_sencilla.png -o salida\vivienda --puerta=masX
+# por refine (lo que lanza el panel):  refine <imagen> --preset fulgor_edificio_40k --runner local [--puerta=-Y]
+```
+
+`--puerta=-Y` lleva el `=` porque argparse toma un `-Y` suelto por una opción (también vale `menosY`, `masX`...). Si la
+carpeta ya tiene las vistas de la misma entrada, `refine` con `--puerta` no vuelve a generar. La entrada puede ser también
+el GLB de 700.000 ya generado.
+
 ## Triángulos automáticos (`--presupuesto auto`)
 
 Con `--presupuesto auto` el objetivo del preset es el **máximo**: MeshForge baja de ahí (cada paso al 65 %) mientras la

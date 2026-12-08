@@ -53,6 +53,7 @@ class MetodoEdificio40k:
     weighted: bool = True
     peso_weighted: int = 50
     prefer_gpu: bool = True
+    exportar_ao: bool = False
 
 
 def normalizar_puerta(valor: str | None) -> str:
@@ -94,6 +95,7 @@ def config_blender(modo: str, carpeta: Path, nombre: str, metodo: MetodoEdificio
         "weighted": metodo.weighted,
         "peso_weighted": metodo.peso_weighted,
         "prefer_gpu": metodo.prefer_gpu,
+        "exportar_ao": metodo.exportar_ao,
     }
     cfg.update({k: (str(v) if isinstance(v, Path) else v) for k, v in extra.items()})
     return cfg
@@ -274,6 +276,12 @@ def terminar_edificio(
     )
     for sufijo in ("BaseColor", "Normal"):
         shutil.copy2(inter / f"T_{nombre}_{sufijo}.png", out / f"T_{nombre}_{sufijo}.png")
+    ao_path = None
+    ao_inter = inter / f"T_{nombre}_AO.png"
+    if metodo.exportar_ao and ao_inter.exists():
+        from PIL import Image
+        ao_path = out / f"T_{nombre}_AO.png"
+        Image.open(ao_inter).convert("L").save(ao_path)
     fbx = out / f"SM_{nombre}.fbx"
     glb = out / f"{nombre}_game_ready.glb"
     r_red = _ejecutar_blender(
@@ -320,7 +328,11 @@ def terminar_edificio(
         "dimensiones_m": r_juego.get("dimensiones_m"),
         "exports": {"fbx_lod0": str(fbx), "glb_lod0": str(glb), "lods": [], "collider_fbx": None,
                     "intermedia_fbx": str(inter / f"SM_{nombre}.fbx"), "preview_compare": str(preview)},
-        "textures": {"albedo": str(out / f"T_{nombre}_BaseColor.png"), "normal": str(out / f"T_{nombre}_Normal.png")},
+        "textures": {
+            "albedo": str(out / f"T_{nombre}_BaseColor.png"),
+            "normal": str(out / f"T_{nombre}_Normal.png"),
+            **({"ao": str(ao_path)} if ao_path else {}),
+        },
         "vistas": {"alta": estado["vistas"], "final": vistas_final},
         "file_size": {"input_mb": entrada_mb, "output_glb_mb": round(glb.stat().st_size / 2**20, 2) if glb.exists() else None},
         "qa": {"score": None, "grade": None, "checks": qa_checks, "nota": "métricas informativas (sin Quality Gate bloqueante)"},
@@ -365,3 +377,57 @@ def generar_edificio_40k(
     if puerta is None:
         return estado
     return terminar_edificio(out, puerta, blender_path=blender_path, metodo=metodo)
+
+
+def ejecutar_edificio_remoto_ssh(
+    entrada: str | Path,
+    out_dir: str | Path,
+    puerta: str | None = None,
+    nombre: str | None = None,
+    comfy_url: str = DEFAULT_COMFY_URL,
+    seed: int = 56,
+    exportar_ao: bool = False,
+    remote_config=None,
+) -> dict:
+    """9-dic: ejecuta `fulgor_edificio_40k` por SSH en la torre (BigPC) desde el portátil y trae los archivos."""
+    import secrets
+    from meshforge.remote_runner import RemoteTowerConfig, _run_scp, _run_ssh_ps
+
+    remote = remote_config or RemoteTowerConfig()
+    entrada_p = Path(entrada).resolve()
+    out_p = Path(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    if not entrada_p.exists():
+        raise FileNotFoundError(f"No existe la entrada: {entrada_p}")
+    if puerta is not None:
+        puerta = normalizar_puerta(puerta)
+
+    job_id = f"ed40k_{secrets.token_hex(6)}"
+    rem_dir = f"{remote.remote_work_root}\\{job_id}"
+    rem_in = f"{rem_dir}\\{entrada_p.name}"
+    rem_out = f"{rem_dir}\\out"
+    _run_ssh_ps(remote, f"New-Item -ItemType Directory -Force -Path '{rem_out}' | Out-Null", "crear carpeta remota 40k")
+    _run_scp(remote, [str(entrada_p), f"{remote.ssh_host}:{rem_in}"], "subir entrada edificio 40k")
+
+    extra = [f"--puerta={puerta}"] if puerta else []
+    if nombre:
+        extra += ["--nombre", nombre]
+    if exportar_ao:
+        extra += ["--ao"]
+    args_cli = " ".join(
+        f'"{a}"' if " " in a else a
+        for a in ["edificio", rem_in, "-o", rem_out, "--comfy-url", comfy_url, "--seed", str(seed), *extra]
+    )
+    ps = (
+        "$env:PYTHONUTF8='1'; "
+        "$py='D:\\IA\\ComfyUI_045\\python_embeded\\python.exe'; "
+        "$boot=\"import sys; sys.path[:0]=[r'D:\\IA\\meshforge\\src', r'D:\\IA\\meshforge\\deps']; "
+        "from meshforge.cli import main; raise SystemExit(main(sys.argv[1:]))\"; "
+        f"& $py -X utf8 -c $boot {args_cli}"
+    )
+    proc = _run_ssh_ps(remote, ps, "ejecutar fulgor_edificio_40k remoto")
+    _run_scp(remote, ["-r", f"{remote.ssh_host}:{rem_out}/*", str(out_p)], "descargar salida edificio 40k")
+    try:
+        return json.loads((proc.stdout or "").strip())
+    except ValueError:
+        return {"estado": "completado_remoto", "out_dir": str(out_p), "stdout": (proc.stdout or "")[-1000:]}

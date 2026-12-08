@@ -184,3 +184,11 @@ def test_medir_normal_map_neutro_y_invertido(tmp_path: Path):
     Image.fromarray(np.full((8, 8, 3), [128, 128, 0], np.uint8)).save(malo)
     m2 = e40.medir_normal_map(malo)
     assert m2["normal_z_pos_pct"] == 0.0
+
+
+def test_cli_edificio_ao_y_runner_ssh(tmp_path: Path):
+    parser = build_parser()
+    a = parser.parse_args(["edificio", "ed_casa.png", "--ao", "--runner", "ssh", "--puerta=-Y"])
+    assert a.ao is True and a.runner == "ssh" and a.puerta == "-Y"
+    cfg = e40.config_blender("juego", tmp_path, "Casa", e40.MetodoEdificio40k(exportar_ao=True))
+    assert cfg["exportar_ao"] is True

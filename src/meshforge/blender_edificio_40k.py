@@ -677,6 +677,19 @@ img_nrm.pixels.foreach_set(_n.ravel()); img_nrm.update()
 img_col.filepath_raw = os.path.join(OUT, "T_%s_BaseColor.png" % NAME); img_col.file_format = "PNG"; img_col.save()
 img_nrm.filepath_raw = os.path.join(OUT, "T_%s_Normal.png" % NAME); img_nrm.file_format = "PNG"; img_nrm.save()
 
+if CFG.get("exportar_ao"):
+    img_ao = bpy.data.images.new("T_%s_AO" % NAME, TEX, TEX, alpha=False)
+    img_ao.colorspace_settings.name = "Non-Color"
+    n_ao = nt.nodes.new("ShaderNodeTexImage"); n_ao.image = img_ao
+    prev_s = bpy.context.scene.cycles.samples
+    bpy.context.scene.cycles.samples = 16
+    try:
+        bake("AO", n_ao, extr, dist, True)
+    finally:
+        bpy.context.scene.cycles.samples = prev_s
+    img_ao.filepath_raw = os.path.join(OUT, "T_%s_AO.png" % NAME); img_ao.file_format = "PNG"; img_ao.save()
+    report["ao"] = img_ao.filepath_raw
+
 # ---------- 5. exportar ------------------------------------------------------------------
 bpy.data.objects.remove(high, do_unlink=True)
 select_only(low)

@@ -882,6 +882,7 @@ def bake_pass(
     extrusion: float,
     max_ray: float,
     normal_space: str = "opengl",
+    use_alpha_sentinel: bool = False,
 ) -> None:
     log(f"Horneando mapa {bake_type} ({img.size[0]}x{img.size[1]})...")
     tex_node.image = img
@@ -923,7 +924,14 @@ def bake_pass(
             bake.margin_type = "EXTEND"
         except Exception:
             pass
-        bake.use_clear = True
+        if use_alpha_sentinel:
+            # 9-dic: centinela alfa=0 para distinguir píxeles sin impacto de materiales negros reales (ventanas/hierro).
+            w, h = img.size
+            img.pixels.foreach_set(np.zeros(h * w * 4, dtype=np.float32))
+            img.update()
+            bake.use_clear = False
+        else:
+            bake.use_clear = True
 
     prev_samples = scene.cycles.samples
     if bake_type == "NORMAL":
@@ -941,18 +949,30 @@ def bake_pass(
 
 
 def inpaint_unhit_albedo_inplace(albedo_img: bpy.types.Image, threshold: float = 0.012, max_iters: int = 128) -> dict:
-    """Rellena pixeles sin impacto (negro puro en Albedo) propagando el color valido mas cercano.
+    """Rellena pixeles sin impacto propagando el color valido mas cercano.
 
-    No altera ningun pixel con color valido y registra exactamente cuantos pixeles se han rellenado.
+    Usa el canal alfa (centinela alfa=0 en pixeles sin impacto) para no confundir materiales oscuros reales
+    (ventanas negras, hierro) con huecos de horneado; si la imagen viene totalmente opaca cae al umbral de brillo.
     """
     w, h = albedo_img.size
     rgba = np.array(albedo_img.pixels[:], dtype=np.float32).reshape((h, w, 4))
     rgb = rgba[:, :, :3].copy()
-    valid = rgb.max(axis=-1) >= threshold
+    alpha = rgba[:, :, 3]
+    usa_alfa = bool((alpha < 0.5).any())
+    if usa_alfa:
+        valid = alpha >= 0.5
+        metodo = "alpha_sentinel"
+    else:
+        valid = rgb.max(axis=-1) >= threshold
+        metodo = "brightness_threshold"
     unhit_initial = int((~valid).sum())
     total_px = int(w * h)
     if unhit_initial == 0 or not np.any(valid):
-        return {"filled_pixels": 0, "filled_pct": 0.0, "iterations": 0}
+        if usa_alfa:
+            rgba[:, :, 3] = 1.0
+            albedo_img.pixels.foreach_set(rgba.ravel())
+            albedo_img.update()
+        return {"filled_pixels": 0, "filled_pct": 0.0, "iterations": 0, "method": metodo}
 
     iters = 0
     for it in range(1, max_iters + 1):
@@ -983,12 +1003,14 @@ def inpaint_unhit_albedo_inplace(albedo_img: bpy.types.Image, threshold: float =
 
     filled = unhit_initial - int((~valid).sum())
     rgba[:, :, :3] = np.clip(rgb, 0.0, 1.0)
+    rgba[:, :, 3] = 1.0
     albedo_img.pixels.foreach_set(rgba.ravel())
     albedo_img.update()
     stats = {
         "filled_pixels": int(filled),
         "filled_pct": round(100.0 * filled / max(1, total_px), 4),
         "iterations": int(iters),
+        "method": metodo,
     }
     log(f"Albedo inpaint: rellenados {stats['filled_pixels']:,} pixeles sin impacto ({stats['filled_pct']}%) en {iters} pasos")
     return stats
@@ -1600,7 +1622,7 @@ def main() -> None:
 
     img_albedo = make_image("Bake_Albedo", tex_size, "sRGB")
     saved = override_highpoly_universal(high_obj, "base_color")
-    bake_pass(high_obj, low_obj, bake_tex_node, img_albedo, "EMIT", extrusion, max_ray)
+    bake_pass(high_obj, low_obj, bake_tex_node, img_albedo, "EMIT", extrusion, max_ray, use_alpha_sentinel=True)
     restore_highpoly_materials(saved)
     albedo_inpaint = inpaint_unhit_albedo_inplace(img_albedo)
     albedo_path = tex_dir / f"{stem}_albedo.png"

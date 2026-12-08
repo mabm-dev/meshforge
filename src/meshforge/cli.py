@@ -83,6 +83,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_edif.add_argument("--blender", default=None)
     p_edif.add_argument("--gltfpack", default=None, help="Ruta de gltfpack.exe (por defecto MESHFORGE_GLTFPACK o D:/IA/gltfpack/gltfpack.exe).")
     p_edif.add_argument("--cpu", action="store_true", help="Hornear el relieve con Cycles en CPU.")
+    p_edif.add_argument("--ao", action="store_true", help="Hornear y exportar también T_<Nombre>_AO.png (_OcclusionMap lineal L).")
+    p_edif.add_argument("--runner", choices=("local", "ssh"), default="local", help="Ejecutar en local (BigPC) o remoto por SSH desde portátil.")
+    p_edif.add_argument("--ssh-host", default=DEFAULT_SSH_HOST)
+    p_edif.add_argument("--ssh-key", default=DEFAULT_SSH_KEY)
 
     p_batch = sub.add_parser("batch", help="Procesa una carpeta entera de archivos 3D con cache y galeria HTML.")
     p_batch.add_argument("input_dir", help="Carpeta con archivos .glb/.fbx/.obj.")
@@ -169,9 +173,26 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "edificio":
-        from meshforge.edificio_40k import MetodoEdificio40k, generar_edificio_40k, terminar_edificio
+        from meshforge.edificio_40k import (
+            MetodoEdificio40k,
+            ejecutar_edificio_remoto_ssh,
+            generar_edificio_40k,
+            terminar_edificio,
+        )
 
-        metodo = MetodoEdificio40k(prefer_gpu=not args.cpu)
+        if args.runner == "ssh":
+            if not args.entrada:
+                parser.error("--runner ssh necesita la imagen o GLB de entrada")
+            out_dir = Path(args.out) if args.out else Path("output") / Path(args.entrada).stem
+            remote_cfg = RemoteTowerConfig(ssh_host=args.ssh_host, ssh_key=args.ssh_key)
+            resultado = ejecutar_edificio_remoto_ssh(
+                args.entrada, out_dir, puerta=args.puerta, nombre=args.nombre,
+                comfy_url=args.comfy_url, seed=args.seed, exportar_ao=args.ao, remote_config=remote_cfg,
+            )
+            print(json.dumps(resultado, indent=2, ensure_ascii=False))
+            return 0
+
+        metodo = MetodoEdificio40k(prefer_gpu=not args.cpu, exportar_ao=args.ao)
         if args.gltfpack:
             metodo.gltfpack = args.gltfpack
         if args.continuar:

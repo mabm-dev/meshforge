@@ -169,3 +169,18 @@ def test_componer_comparativa(tmp_path: Path):
     dest = e40.componer_comparativa([("alta", a), ("40k", b)], tmp_path / "c.png", alto=64)
     im = Image.open(dest)
     assert im.size == (64 + 80, 64 + 34)
+
+
+def test_medir_normal_map_neutro_y_invertido(tmp_path: Path):
+    bueno = tmp_path / "normal_ok.png"
+    # Fondo tangente neutro (0.5, 0.5, 1.0) -> (128, 128, 255)
+    Image.fromarray(np.full((16, 16, 3), [128, 128, 255], np.uint8)).save(bueno)
+    m = e40.medir_normal_map(bueno)
+    assert m["normal_z_pos_pct"] == 100.0
+    assert m["normal_unit_pct"] == 100.0
+    assert m["normal_resolucion"] == [16, 16]
+
+    malo = tmp_path / "normal_bad.png"
+    Image.fromarray(np.full((8, 8, 3), [128, 128, 0], np.uint8)).save(malo)
+    m2 = e40.medir_normal_map(malo)
+    assert m2["normal_z_pos_pct"] == 0.0

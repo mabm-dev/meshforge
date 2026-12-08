@@ -196,6 +196,31 @@ def preparar_vistas(
     return estado
 
 
+def medir_normal_map(ruta: str | Path) -> dict:
+    """Metricas informativas crudas del Normal Map tangente (Z+ % y longitud unitaria %), sin bloquear exportacion."""
+    p = Path(ruta)
+    if not p.is_file():
+        return {}
+    try:
+        import numpy as np
+        from PIL import Image
+
+        im = Image.open(p).convert("RGB")
+        arr = np.asarray(im, dtype=np.float32) / 255.0
+        vec = arr * 2.0 - 1.0
+        # Ignora el fondo neutro exacto (0.5, 0.5, 1.0) si hubiera zonas sin pintar, pero lo incluye en validez Z+
+        normas = np.linalg.norm(vec, axis=2)
+        z_pos = float((vec[:, :, 2] > 0.0).mean() * 100.0)
+        unit = float(((normas >= 0.85) & (normas <= 1.15)).mean() * 100.0)
+        return {
+            "normal_z_pos_pct": round(z_pos, 1),
+            "normal_unit_pct": round(unit, 1),
+            "normal_resolucion": [int(im.width), int(im.height)],
+        }
+    except Exception:
+        return {}
+
+
 def componer_comparativa(imagenes: list[tuple[str, str | Path]], destino: str | Path, alto: int = 640) -> Path:
     """Pone en fila varias vistas con su rotulo debajo (Pillow)."""
     from PIL import Image, ImageDraw
@@ -273,6 +298,12 @@ def terminar_edificio(
     tris_alta = int(estado.get("tris_alta") or r_juego.get("tris_alta") or 0)
     tris_final = int(r_red["despues"]["tris"])
     entrada_mb = round(Path(estado["glb_alta"]).stat().st_size / 2**20, 2) if Path(estado["glb_alta"]).exists() else None
+    qa_checks = {
+        "puerta": puerta,
+        "tris_intermedia": r_juego.get("tris_baja"),
+        "color_rayos_sin_impacto": r_juego.get("color_rayos_sin_impacto"),
+        **medir_normal_map(out / f"T_{nombre}_Normal.png"),
+    }
     report = {
         "stem": nombre,
         "preset": PRESET,
@@ -292,7 +323,7 @@ def terminar_edificio(
         "textures": {"albedo": str(out / f"T_{nombre}_BaseColor.png"), "normal": str(out / f"T_{nombre}_Normal.png")},
         "vistas": {"alta": estado["vistas"], "final": vistas_final},
         "file_size": {"input_mb": entrada_mb, "output_glb_mb": round(glb.stat().st_size / 2**20, 2) if glb.exists() else None},
-        "qa": {"score": None, "grade": None, "checks": {}, "nota": "sin Quality Gate: lo visual lo valida Miguel"},
+        "qa": {"score": None, "grade": None, "checks": qa_checks, "nota": "métricas informativas (sin Quality Gate bloqueante)"},
         "elapsed_sec": round(time.perf_counter() - t0, 1),
         "metodo": asdict(metodo),
     }
